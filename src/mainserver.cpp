@@ -286,21 +286,21 @@ void handleRoot() { server.send(200, "text/html", mainPage()); }
 void handleToggle()
 {
   int led = server.arg("led").toInt();
-  if (led == 1)
-  {
+
+  if (led == 1) {
     led1_state = !led1_state;
-    Serial.println("YOUR CODE TO CONTROL LED1");
+    digitalWrite(LED1_PIN, led1_state ? HIGH : LOW);
   }
-  else if (led == 2)
-  {
+  else if (led == 2) {
     led2_state = !led2_state;
-    Serial.println("YOUR CODE TO CONTROL LED2");
+    digitalWrite(LED2_PIN, led2_state ? HIGH : LOW);
+    Serial.println(led2_state ? "GPIO 41 -> HIGH" : "GPIO 41 -> LOW");
   }
+
   server.send(200, "application/json",
               "{\"led1\":\"" + String(led1_state ? "ON" : "OFF") +
-                  "\",\"led2\":\"" + String(led2_state ? "ON" : "OFF") + "\"}");
+              "\",\"led2\":\"" + String(led2_state ? "ON" : "OFF") + "\"}");
 }
-
 void handleSensors()
 {
   float t = glob_temperature;
