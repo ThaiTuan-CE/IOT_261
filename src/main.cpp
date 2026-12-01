@@ -1,5 +1,5 @@
 #include "global.h"
-
+#include "sensor_avg.h"
 #include "led_blinky.h"
 #include "neo_blinky.h"
 #include "temp_humi_monitor.h"
@@ -10,6 +10,12 @@
 void setup()
 {
   Serial.begin(115200);
+  
+  if (xSensorMutex == NULL)
+{
+    Serial.println("Failed to create sensor mutex!");
+    return;
+}
 
 
   xTaskCreate(led_blinky, "Task LED Blink", 2048, NULL, 2, NULL);
