@@ -1,6 +1,7 @@
 #include "mainserver.h"
 #include <WiFi.h>
 #include <WebServer.h>
+#include "sensor_avg.h"
 
 bool led1_state = false;
 bool led2_state = false;
@@ -14,8 +15,12 @@ bool connecting = false;
 
 String mainPage()
 {
-  float temperature = glob_temperature;
-  float humidity = glob_humidity;
+  float temperature, humidity;
+  bool hasAverage = getAverage(&temperature, &humidity);
+
+  String tempDisplay = hasAverage ? String(temperature, 2) : "--";
+  String humDisplay = hasAverage ? String(humidity, 2) : "--";
+  
   String led1 = led1_state ? "ON" : "OFF";
   String led2 = led2_state ? "ON" : "OFF";
 
@@ -112,12 +117,12 @@ String mainPage()
     <div class="container">
       <h1>📊 ESP32 Dashboard</h1>
       <div class="sensor">
-        🌡️ Nhiệt độ: <span id="temp">)rawliteral" +
-         String(temperature) + R"rawliteral(</span> &deg;C
+        🌡️ Nhiệt độ (của 10 lần đo) : <span id="temp">)rawliteral" +
+        tempDisplay + R"rawliteral(</span> &deg;C
       </div>
       <div class="sensor">
-        💧 Độ ẩm: <span id="hum">)rawliteral" +
-         String(humidity) + R"rawliteral(</span> %
+        💧 Độ ẩm (của 10 lần đo) : <span id="hum">)rawliteral" +
+         humDisplay + R"rawliteral(</span> %
       </div>
 
       <div>
@@ -139,15 +144,79 @@ String mainPage()
             document.getElementById('l2').innerText=json.led2;
           });
       }
+          // LAB4 - Bai tap 2
+    const T_LIMIT = {
+        caution: 30,
+        warning: 35,
+        danger: 40
+    };
 
-      setInterval(()=>{
+    function updateTemperature(value) {
+        const tempElement = document.getElementById('temp');
+        const levelElement = document.getElementById('temp_level');
+
+        // Xu ly khi chua co du lieu cam bien
+        if (value === "--" || value === null ||
+            !Number.isFinite(Number(value))) {
+
+            tempElement.innerText = "--";
+            tempElement.style.color = "#00FFCC";
+            levelElement.innerText = "Chưa có dữ liệu";
+            levelElement.style.color = "#00FFCC";
+            return;
+        }
+
+        const t = Number(value);
+
+        let color;
+        let level;
+        let icon = "";
+
+        if (t < T_LIMIT.caution) {
+            color = "#00FFCC";
+            level = "Bình thường";
+        }
+        else if (t < T_LIMIT.warning) {
+            color = "#FFE066";
+            level = "Chú ý";
+        }
+        else if (t < T_LIMIT.danger) {
+            color = "#FF9F43";
+            level = "Cảnh báo";
+            icon = "⚠ ";
+        }
+        else {
+            color = "#FF4D4D";
+            level = "Nguy hiểm";
+            icon = "⚠ ";
+        }
+
+        tempElement.innerText = icon + t.toFixed(2);
+        tempElement.style.color = color;
+
+        levelElement.innerText = "(" + level + ")";
+        levelElement.style.color = color;
+    }
+
+    // Cap nhat ngay khi mo trang
+    updateTemperature(
+        document.getElementById('temp').innerText
+    );
+
+    // Cap nhat moi 3 giay
+    setInterval(()=>{
         fetch('/sensors')
-          .then(res=>res.json())
-          .then(d=>{
-            document.getElementById('temp').innerText=d.temp;
-            document.getElementById('hum').innerText=d.hum;
-          });
-      },3000);
+            .then(res=>res.json())
+            .then(d=>{
+                updateTemperature(d.temp);
+
+                document.getElementById('hum').innerText = d.hum;
+            });
+    },3000);
+
+    //updateTemperature(28);
+
+      
     </script>
   </body>
   </html>
@@ -303,10 +372,19 @@ void handleToggle()
 }
 void handleSensors()
 {
-  float t = glob_temperature;
-  float h = glob_humidity;
-  String json = "{\"temp\":" + String(t) + ",\"hum\":" + String(h) + "}";
-  server.send(200, "application/json", json);
+    float t, h;
+
+    if (!getAverage(&t, &h))
+    {
+        server.send(200, "application/json",
+                    "{\"temp\":\"--\",\"hum\":\"--\"}");
+        return;
+    }
+
+    String json = "{\"temp\":" + String(t, 2) +
+                  ",\"hum\":" + String(h, 2) + "}";
+
+    server.send(200, "application/json", json);
 }
 
 void handleSettings() { server.send(200, "text/html", settingsPage()); }
