@@ -2,6 +2,9 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include "sensor_avg.h"
+#include "global.h"
+#include <Adafruit_NeoPixel.h>
+Adafruit_NeoPixel strip(1, LED2_PIN, NEO_GRB + NEO_KHZ800);
 
 bool led1_state = false;
 bool led2_state = false;
@@ -15,14 +18,16 @@ bool connecting = false;
 
 String mainPage()
 {
-  float temperature, humidity;
-  bool hasAverage = getAverage(&temperature, &humidity);
+  //ex1: Get the average temperature and humidity
+float temperature, humidity;
 
-  String tempDisplay = hasAverage ? String(temperature, 2) : "--";
-  String humDisplay = hasAverage ? String(humidity, 2) : "--";
-  
-  String led1 = led1_state ? "ON" : "OFF";
-  String led2 = led2_state ? "ON" : "OFF";
+bool hasAverage = getAverage(&temperature, &humidity);
+
+String tempDisplay = hasAverage ? String(temperature, 2) : "--";
+String humDisplay = hasAverage ? String(humidity, 2) : "--";
+
+String led1 = led1_state ? "ON" : "OFF";
+String led2 = led2_state ? "ON" : "OFF";
 
   return R"rawliteral(
   <!DOCTYPE html>
@@ -117,11 +122,11 @@ String mainPage()
     <div class="container">
       <h1>📊 ESP32 Dashboard</h1>
       <div class="sensor">
-        🌡️ Nhiệt độ (của 10 lần đo) : <span id="temp">)rawliteral" +
-        tempDisplay + R"rawliteral(</span> &deg;C
+        🌡️ Nhiệt độ (TB của 10): <span id="temp">)rawliteral" +
+         tempDisplay + R"rawliteral(</span> &deg;C
       </div>
       <div class="sensor">
-        💧 Độ ẩm (của 10 lần đo) : <span id="hum">)rawliteral" +
+        💧 Độ ẩm (TB của 10): <span id="hum">)rawliteral" +
          humDisplay + R"rawliteral(</span> %
       </div>
 
@@ -144,79 +149,15 @@ String mainPage()
             document.getElementById('l2').innerText=json.led2;
           });
       }
-          // LAB4 - Bai tap 2
-    const T_LIMIT = {
-        caution: 30,
-        warning: 35,
-        danger: 40
-    };
 
-    function updateTemperature(value) {
-        const tempElement = document.getElementById('temp');
-        const levelElement = document.getElementById('temp_level');
-
-        // Xu ly khi chua co du lieu cam bien
-        if (value === "--" || value === null ||
-            !Number.isFinite(Number(value))) {
-
-            tempElement.innerText = "--";
-            tempElement.style.color = "#00FFCC";
-            levelElement.innerText = "Chưa có dữ liệu";
-            levelElement.style.color = "#00FFCC";
-            return;
-        }
-
-        const t = Number(value);
-
-        let color;
-        let level;
-        let icon = "";
-
-        if (t < T_LIMIT.caution) {
-            color = "#00FFCC";
-            level = "Bình thường";
-        }
-        else if (t < T_LIMIT.warning) {
-            color = "#FFE066";
-            level = "Chú ý";
-        }
-        else if (t < T_LIMIT.danger) {
-            color = "#FF9F43";
-            level = "Cảnh báo";
-            icon = "⚠ ";
-        }
-        else {
-            color = "#FF4D4D";
-            level = "Nguy hiểm";
-            icon = "⚠ ";
-        }
-
-        tempElement.innerText = icon + t.toFixed(2);
-        tempElement.style.color = color;
-
-        levelElement.innerText = "(" + level + ")";
-        levelElement.style.color = color;
-    }
-
-    // Cap nhat ngay khi mo trang
-    updateTemperature(
-        document.getElementById('temp').innerText
-    );
-
-    // Cap nhat moi 3 giay
-    setInterval(()=>{
+      setInterval(()=>{
         fetch('/sensors')
-            .then(res=>res.json())
-            .then(d=>{
-                updateTemperature(d.temp);
-
-                document.getElementById('hum').innerText = d.hum;
-            });
-    },3000);
-
-    //updateTemperature(28);
-
-      
+          .then(res=>res.json())
+          .then(d=>{
+            document.getElementById('temp').innerText=d.temp;
+            document.getElementById('hum').innerText=d.hum;
+          });
+      },3000);
     </script>
   </body>
   </html>
@@ -354,22 +295,42 @@ void handleRoot() { server.send(200, "text/html", mainPage()); }
 
 void handleToggle()
 {
-  int led = server.arg("led").toInt();
+    int led = server.arg("led").toInt();
 
-  if (led == 1) {
-    led1_state = !led1_state;
-    digitalWrite(LED1_PIN, led1_state ? HIGH : LOW);
-  }
-  else if (led == 2) {
-    led2_state = !led2_state;
-    digitalWrite(LED2_PIN, led2_state ? HIGH : LOW);
-    Serial.println(led2_state ? "GPIO 41 -> HIGH" : "GPIO 41 -> LOW");
-  }
+    if (led == 1)
+    {
+        led1_state = !led1_state;
 
-  server.send(200, "application/json",
-              "{\"led1\":\"" + String(led1_state ? "ON" : "OFF") +
-              "\",\"led2\":\"" + String(led2_state ? "ON" : "OFF") + "\"}");
+        digitalWrite(LED1_PIN, led1_state ? HIGH : LOW);
+
+        Serial.println(led1_state ? "LED1 ON" : "LED1 OFF");
+    }
+    else if (led == 2)
+    {
+        led2_state = !led2_state;
+
+        if (led2_state)
+        {
+            // Bat NeoPixel mau do
+            strip.setPixelColor(0, strip.Color(255, 0, 0));
+        }
+        else
+        {
+            // Tat NeoPixel
+            strip.setPixelColor(0, strip.Color(0, 0, 0));
+        }
+
+        strip.show();
+
+        Serial.println(led2_state ? "LED2 ON" : "LED2 OFF");
+    }
+
+    server.send(200, "application/json",
+        "{\"led1\":\"" + String(led1_state ? "ON" : "OFF") +
+        "\",\"led2\":\"" + String(led2_state ? "ON" : "OFF") + "\"}");
 }
+
+
 void handleSensors()
 {
     float t, h;
@@ -386,6 +347,7 @@ void handleSensors()
 
     server.send(200, "application/json", json);
 }
+
 
 void handleSettings() { server.send(200, "text/html", settingsPage()); }
 
@@ -443,6 +405,11 @@ void connectToWiFi()
 void main_server_task(void *pvParameters)
 {
   pinMode(BOOT_PIN, INPUT_PULLUP);
+   // Khoi tao NeoPixel
+    strip.begin();
+    strip.setBrightness(50);
+    strip.clear();
+    strip.show();
 
   startAP();
   setupServer();
