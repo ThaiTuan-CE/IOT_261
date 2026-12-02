@@ -5,6 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include <atomic>
 
 extern float glob_temperature;
 extern float glob_humidity;
@@ -14,9 +15,7 @@ extern String ssid;
 extern String password;
 extern String wifi_ssid;
 extern String wifi_password;
-extern boolean isWifiConnected;
 
-
-extern boolean isWifiConnected;
+extern std::atomic<bool> isWifiConnected;
 extern SemaphoreHandle_t xBinarySemaphoreInternet;
 #endif

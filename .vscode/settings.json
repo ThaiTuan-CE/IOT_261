@@ -15,5 +15,7 @@
         "initializer_list": "cpp",
         "span": "cpp",
         "regex": "cpp"
-    }
+    },
+    "idf.currentSetup": "C:\\esp\\v6.1\\esp-idf",
+    "cmake.sourceDirectory": "C:/Users/ADMIN/Documents/Subject/IOT/Assignment/YoloUNO_PlatformIO/lib/ArduinoJson/src"
 }

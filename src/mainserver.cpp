@@ -15,6 +15,22 @@ WebServer server(80);
 unsigned long connect_start_ms = 0;
 bool connecting = false;
 
+// LAB4 - Exercise 4: Wi-Fi state machine
+// isAPMode = true whenever the AP is still active.
+enum class WifiState {
+    AP_READY, CONNECT_REQUESTED, CONNECTING,
+    WAIT_ACK, SWITCH_PENDING, STA_READY, FAILED
+};
+static WifiState wifiState = WifiState::AP_READY;
+static const unsigned long CONNECT_TIMEOUT_MS = 10000;
+static const unsigned long ACK_TIMEOUT_MS = 60000;
+static const unsigned long AP_GRACE_MS = 2000;
+static const unsigned long BOOT_DEBOUNCE_MS = 30;
+static unsigned long success_ms = 0;
+static unsigned long ack_ms = 0;
+static String staIp;
+static String wifiError;
+
 
 String mainPage()
 {
@@ -124,10 +140,12 @@ String led2 = led2_state ? "ON" : "OFF";
       <div class="sensor">
         🌡️ Nhiệt độ (TB của 10): <span id="temp">)rawliteral" +
          tempDisplay + R"rawliteral(</span> &deg;C
+         <span id="temp_level"></span>
       </div>
       <div class="sensor">
         💧 Độ ẩm (TB của 10): <span id="hum">)rawliteral" +
          humDisplay + R"rawliteral(</span> %
+          <span id="hum_level"></span>
       </div>
 
       <div>
@@ -150,14 +168,130 @@ String led2 = led2_state ? "ON" : "OFF";
           });
       }
 
-      setInterval(()=>{
+    // LAB4 - Bai tap 2
+    const T_LIMIT = {
+        caution: 30,
+        warning: 35,
+        danger: 40
+    };
+
+    function updateTemperature(value) {
+        const tempElement = document.getElementById('temp');
+        const levelElement = document.getElementById('temp_level');
+
+        // Xu ly khi chua co du lieu cam bien
+        if (value === "--" || value === null ||
+            !Number.isFinite(Number(value))) {
+
+            tempElement.innerText = "--";
+            tempElement.style.color = "#00FFCC";
+            levelElement.innerText = "Chưa có dữ liệu";
+            levelElement.style.color = "#00FFCC";
+            return;
+        }
+
+        const t = Number(value);
+
+        let color;
+        let level;
+        let icon = "";
+
+        if (t < T_LIMIT.caution) {
+            color = "#00FFCC";
+            level = "Bình thường";
+        }
+        else if (t < T_LIMIT.warning) {
+            color = "#FFE066";
+            level = "Chú ý";
+        }
+        else if (t < T_LIMIT.danger) {
+            color = "#FF9F43";
+            level = "Cảnh báo";
+            icon = "⚠ ";
+        }
+        else {
+            color = "#FF4D4D";
+            level = "Nguy hiểm";
+            icon = "⚠ ";
+        }
+
+        tempElement.innerText = icon + t.toFixed(2);
+        tempElement.style.color = color;
+
+        levelElement.innerText = "(" + level + ")";
+        levelElement.style.color = color;
+    }
+
+    // Cap nhat ngay khi mo trang
+    updateTemperature(
+        document.getElementById('temp').innerText
+    );
+
+    // LAB4 - Exercise 3
+function updateHumidity(value, level) {
+
+    const humElement = document.getElementById('hum');
+    const levelElement = document.getElementById('hum_level');
+
+    const HUM_DISPLAY = {
+        ok: {
+            color: "#00FFCC",
+            text: "Bình thường",
+            icon: ""
+        },
+
+        dry: {
+            color: "#FFE066",
+            text: "Chú ý - Khô",
+            icon: ""
+        },
+
+        humid: {
+            color: "#FF9F43",
+            text: "Cảnh báo - Ẩm",
+            icon: "⚠ "
+        },
+
+        danger: {
+            color: "#FF4D4D",
+            text: "Nguy hiểm",
+            icon: "⚠ "
+        },
+
+        unknown: {
+            color: "#00FFCC",
+            text: "Chưa có dữ liệu",
+            icon: ""
+        }
+    };
+
+    const display = HUM_DISPLAY[level] ||
+                    HUM_DISPLAY.unknown;
+
+    const h = Number(value);
+
+    humElement.innerText =
+        display.icon +
+        (Number.isFinite(h) && value !== null
+            ? h.toFixed(2)
+            : "--");
+
+    humElement.style.color = display.color;
+
+    levelElement.innerText = "(" + display.text + ")";
+    levelElement.style.color = display.color;
+}
+
+    // Cap nhat moi 3 giay
+    setInterval(()=>{
         fetch('/sensors')
-          .then(res=>res.json())
-          .then(d=>{
-            document.getElementById('temp').innerText=d.temp;
-            document.getElementById('hum').innerText=d.hum;
-          });
-      },3000);
+            .then(res=>res.json())
+            .then(d=>{
+                updateTemperature(d.temp);
+
+                updateHumidity(d.hum, d.hum_level);
+            });
+    },3000);
     </script>
   </body>
   </html>
@@ -274,16 +408,90 @@ String settingsPage()
     </div>
 
     <script>
-      document.getElementById('wifiForm').onsubmit = function(e){
+      const form = document.getElementById('wifiForm');
+      const msg = document.getElementById('msg');
+      const submit = form.querySelector('button[type="submit"]');
+      let timer;
+      let gotIP = false;
+      const POLL_MS = 1000;
+      const DISPLAY_MS = 2000;
+
+      function later(ms = POLL_MS) {
+        clearTimeout(timer);
+        timer = setTimeout(pollStatus, ms);
+      }
+
+      async function confirmSTA() {
+        try {
+          const r = await fetch('/confirm-sta', {method:'POST', cache:'no-store'});
+          if (!r.ok) throw new Error('ACK failed');
+          // Keep the success message visible when the AP disappears.
+        } catch (err) {
+          later();
+        }
+      }
+
+      async function pollStatus() {
+        try {
+          const r = await fetch('/wifi-status', {cache:'no-store'});
+          if (!r.ok) throw new Error('HTTP error');
+          const d = await r.json();
+
+          if (d.state === 'connecting') {
+            submit.disabled = true;
+            gotIP = false;
+            msg.textContent = 'Đang kết nối Wi-Fi...';
+            later();
+          } else if (d.state === 'connected' ||
+                     d.state === 'switching' || d.state === 'sta') {
+            gotIP = true;
+            submit.disabled = true;
+            msg.textContent = 'Đã kết nối! IP mới: ' + d.ip +
+              '. Hãy lưu IP, kết nối vào Wi-Fi router và truy cập IP này.';
+            if (d.state === 'connected') {
+              // Give the browser time to display the IP before ACK.
+              clearTimeout(timer);
+              timer = setTimeout(confirmSTA, DISPLAY_MS);
+            }
+          } else if (d.state === 'failed') {
+            gotIP = false;
+            submit.disabled = false;
+            msg.textContent = 'Thất bại: ' + d.error + ' Hãy thử lại.';
+          } else {
+            gotIP = false;
+            submit.disabled = false;
+            msg.textContent = '';
+          }
+        } catch (err) {
+          if (!gotIP) msg.textContent = 'Mất kết nối tạm thời, đang thử lại...';
+          later();
+        }
+      }
+
+      form.onsubmit = async function(e) {
         e.preventDefault();
-        let ssid = document.getElementById('ssid').value;
-        let pass = document.getElementById('pass').value;
-        fetch('/connect?ssid='+encodeURIComponent(ssid)+'&pass='+encodeURIComponent(pass))
-          .then(r=>r.text())
-          .then(msg=>{
-            document.getElementById('msg').innerText = msg;
-          });
+        clearTimeout(timer);
+        gotIP = false;
+        submit.disabled = true;
+        msg.textContent = 'Đang gửi yêu cầu kết nối...';
+        const body = new URLSearchParams({
+          ssid: document.getElementById('ssid').value,
+          pass: document.getElementById('pass').value
+        });
+        try {
+          const r = await fetch('/connect', {method:'POST', body});
+          if (!r.ok && r.status !== 409) {
+            msg.textContent = await r.text();
+            submit.disabled = false;
+            return;
+          }
+        } catch (err) {
+          // The request may have reached the ESP32 before the channel changed.
+        }
+        later();
       };
+
+      pollStatus();
     </script>
   </body>
   </html>
@@ -330,132 +538,244 @@ void handleToggle()
         "\",\"led2\":\"" + String(led2_state ? "ON" : "OFF") + "\"}");
 }
 
-
+// LAB4 - Exercise 5: read one shared averaged snapshot.
 void handleSensors()
 {
-    float t, h;
-
-    if (!getAverage(&t, &h))
-    {
+    SensorSnapshot s;
+    if (!getSensorSnapshot(&s)) {
         server.send(200, "application/json",
-                    "{\"temp\":\"--\",\"hum\":\"--\"}");
+            "{\"temp\":\"--\",\"hum\":\"--\",\"hum_level\":\"unknown\",\"temp_level\":\"unknown\"}");
         return;
     }
-
-    String json = "{\"temp\":" + String(t, 2) +
-                  ",\"hum\":" + String(h, 2) + "}";
-
+    String json = "{\"temp\":" + String(s.temperature, 2) +
+                  ",\"hum\":" + String(s.humidity, 2) +
+                  ",\"hum_level\":\"" + String(s.hum_level) +
+                  "\",\"temp_level\":\"" + String(s.temp_level) + "\"}";
     server.send(200, "application/json", json);
 }
-
 
 void handleSettings() { server.send(200, "text/html", settingsPage()); }
 
 void handleConnect()
 {
-  wifi_ssid = server.arg("ssid");
-  wifi_password = server.arg("pass");
-  server.send(200, "text/plain", "Connecting....");
-  isAPMode = false;
-  connecting = true;
-  connect_start_ms = millis();
-  connectToWiFi();
+    if (wifiState != WifiState::AP_READY && wifiState != WifiState::FAILED) {
+        server.send(409, "text/plain", "Wi-Fi configuration is busy");
+        return;
+    }
+    if (!server.hasArg("ssid") || server.arg("ssid").isEmpty()) {
+        server.send(400, "text/plain", "SSID is required");
+        return;
+    }
+    wifi_ssid = server.arg("ssid");
+    wifi_password = server.arg("pass");
+    staIp = "";
+    wifiError = "";
+    wifiState = WifiState::CONNECT_REQUESTED;
+    server.send(202, "text/plain", "Connecting...");
 }
 
-// ========== WiFi ==========
+void handleWifiStatus()
+{
+    const char *state = "ready";
+    switch (wifiState) {
+        case WifiState::CONNECT_REQUESTED:
+        case WifiState::CONNECTING: state = "connecting"; break;
+        case WifiState::WAIT_ACK: state = "connected"; break;
+        case WifiState::SWITCH_PENDING: state = "switching"; break;
+        case WifiState::STA_READY: state = isWifiConnected ? "sta" : "failed"; break;
+        case WifiState::FAILED: state = "failed"; break;
+        default: break;
+    }
+    // IP and error are generated by the firmware, not user input.
+    String json = String("{\"state\":\"") + state +
+                  "\",\"ip\":\"" + staIp +
+                  "\",\"error\":\"" + wifiError + "\"}";
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", json);
+}
+
+void handleConfirmSTA()
+{
+    if (wifiState == WifiState::WAIT_ACK) {
+        ack_ms = millis();
+        wifiState = WifiState::SWITCH_PENDING;
+        Serial.println("[WIFI] Browser acknowledged STA IP");
+    }
+    if (wifiState == WifiState::SWITCH_PENDING || wifiState == WifiState::STA_READY) {
+        server.send(200, "text/plain", "ACK received");
+    } else {
+        server.send(409, "text/plain", "No pending STA connection");
+    }
+}
+
 void setupServer()
 {
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/toggle", HTTP_GET, handleToggle);
-  server.on("/sensors", HTTP_GET, handleSensors);
-  server.on("/settings", HTTP_GET, handleSettings);
-  server.on("/connect", HTTP_GET, handleConnect);
-  server.begin();
+    server.on("/", HTTP_GET, handleRoot);
+    server.on("/toggle", HTTP_GET, handleToggle);
+    server.on("/sensors", HTTP_GET, handleSensors);
+    server.on("/settings", HTTP_GET, handleSettings);
+    server.on("/connect", HTTP_POST, handleConnect);
+    server.on("/wifi-status", HTTP_GET, handleWifiStatus);
+    server.on("/confirm-sta", HTTP_POST, handleConfirmSTA);
+    server.begin();
 }
 
 void startAP()
 {
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(ssid.c_str(), password.c_str());
-  Serial.print("AP IP address: ");
-  Serial.println(WiFi.softAPIP());
-  isAPMode = true;
-  connecting = false;
+    isWifiConnected = false;
+    connecting = false;
+    staIp = "";
+    wifiError = "";
+    wifi_password = "";
+    wifiState = WifiState::AP_READY;
+    isAPMode = true;
+    if (!WiFi.mode(WIFI_AP) || !WiFi.softAP(ssid.c_str(), password.c_str())) {
+        Serial.println("[WIFI] AP startup failed");
+    }
+    Serial.println("[WIFI] Mode: AP");
+    Serial.print("[WIFI] AP IP: ");
+    Serial.println(WiFi.softAPIP());
+}
+
+// Called only by main_server_task (via connectToWiFi or state processing).
+static void failWifi(const char *reason)
+{
+    isWifiConnected = false;
+    connecting = false;
+    staIp = "";
+    wifi_password = "";
+    wifiError = reason;
+    // Stop STA without restarting the already running AP.
+    if (!WiFi.mode(WIFI_AP)) {
+        Serial.println("[WIFI] Could not restore AP mode");
+    }
+    isAPMode = true;
+    wifiState = WifiState::FAILED;
+    Serial.printf("[WIFI] FAILED: %s\n", reason);
+    Serial.println("[WIFI] Mode: AP - retry available");
 }
 
 void connectToWiFi()
 {
-  WiFi.mode(WIFI_STA);
-  if (wifi_password.isEmpty())
-  {
-    WiFi.begin(wifi_ssid.c_str());
-  }
-  else
-  {
-    WiFi.begin(wifi_ssid.c_str(), wifi_password.c_str());
-  }
-  Serial.print("Connecting to: ");
-  Serial.print(wifi_ssid.c_str());
-
-  Serial.print(" Password: ");
-  Serial.print(wifi_password.c_str());
+    // Keep AP running while enabling the station interface.
+    if (!WiFi.mode(WIFI_AP_STA)) {
+        failWifi("Cannot enable AP_STA");
+        return;
+    }
+    isAPMode = true;
+    isWifiConnected = false;
+    connecting = true;
+    wifiState = WifiState::CONNECTING;
+    connect_start_ms = millis();
+    Serial.println("[WIFI] Mode: AP_STA - connecting");
+    if (wifi_password.isEmpty()) {
+        WiFi.begin(wifi_ssid.c_str());
+    } else {
+        WiFi.begin(wifi_ssid.c_str(), wifi_password.c_str());
+    }
+    // Never print Wi-Fi credentials.
 }
 
-// ========== Main task ==========
 void main_server_task(void *pvParameters)
 {
-  pinMode(BOOT_PIN, INPUT_PULLUP);
-   // Khoi tao NeoPixel
+    pinMode(BOOT_PIN, INPUT_PULLUP);
+    // Preserve NeoPixel initialization from Exercise 1.
     strip.begin();
     strip.setBrightness(50);
     strip.clear();
     strip.show();
 
-  startAP();
-  setupServer();
+    startAP();
+    setupServer(); // Register HTTP routes once.
+    bool lastBoot = HIGH;
+    bool stableBoot = HIGH;
+    unsigned long bootChanged = millis();
+    unsigned long lastHandle = millis();
+    unsigned long lastTimingLog = millis();
 
-  while (1)
-  {
-    server.handleClient();
-
-    // BOOT Button to switch to AP Mode
-    if (digitalRead(BOOT_PIN) == LOW)
-    {
-      vTaskDelay(100);
-      if (digitalRead(BOOT_PIN) == LOW)
-      {
-        if (!isAPMode)
-        {
-          startAP();
-          setupServer();
+    while (1) {
+        unsigned long now = millis();
+        unsigned long gap = now - lastHandle;
+        lastHandle = now;
+        if (gap > 100 && now - lastTimingLog >= 1000) {
+            Serial.printf("[WIFI] handleClient gap: %lu ms\n", gap);
+            lastTimingLog = now;
         }
-      }
+        server.handleClient();
+        now = millis();
+
+        // Non-blocking BOOT debounce.
+        bool reading = digitalRead(BOOT_PIN);
+        if (reading != lastBoot) {
+            lastBoot = reading;
+            bootChanged = now;
+        }
+        if (reading != stableBoot && now - bootChanged >= BOOT_DEBOUNCE_MS) {
+            stableBoot = reading;
+            if (stableBoot == LOW) {
+                Serial.println("[WIFI] BOOT - return to AP");
+                startAP();
+            }
+        }
+
+        switch (wifiState) {
+            case WifiState::CONNECT_REQUESTED:
+                connectToWiFi();
+                break;
+
+            case WifiState::CONNECTING:
+                if (WiFi.status() == WL_CONNECTED &&
+                    WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
+                    staIp = WiFi.localIP().toString();
+                    success_ms = millis();
+                    connecting = false;
+                    wifiState = WifiState::WAIT_ACK;
+                    Serial.print("[WIFI] STA IP: ");
+                    Serial.println(staIp);
+                    Serial.println("[WIFI] AP remains on; waiting for browser ACK");
+                } else if (now - connect_start_ms >= CONNECT_TIMEOUT_MS) {
+                    failWifi("Connection timeout");
+                }
+                break;
+
+            case WifiState::WAIT_ACK:
+                if (WiFi.status() != WL_CONNECTED) {
+                    failWifi("STA connection lost");
+                } else if (now - success_ms >= ACK_TIMEOUT_MS) {
+                    // Unconfirmed configuration: do not silently cut off the AP.
+                    failWifi("Browser ACK timeout");
+                }
+                break;
+
+            case WifiState::SWITCH_PENDING:
+                if (WiFi.status() != WL_CONNECTED) {
+                    failWifi("STA connection lost");
+                } else if (now - ack_ms >= AP_GRACE_MS) {
+                    if (!WiFi.mode(WIFI_STA)) {
+                        failWifi("Cannot switch to STA");
+                        break;
+                    }
+                    wifiState = WifiState::STA_READY;
+                    isAPMode = false;
+                    isWifiConnected = (WiFi.status() == WL_CONNECTED);
+                    wifi_password = "";
+                    Serial.println("[WIFI] AP disabled - Mode: STA");
+                    if (isWifiConnected) xSemaphoreGive(xBinarySemaphoreInternet);
+                }
+                break;
+
+            case WifiState::STA_READY: {
+                bool connectedNow = WiFi.status() == WL_CONNECTED &&
+                                    WiFi.localIP() != IPAddress(0, 0, 0, 0);
+                if (connectedNow) staIp = WiFi.localIP().toString();
+                bool becameConnected = connectedNow && !isWifiConnected;
+                isWifiConnected = connectedNow;
+                if (becameConnected) xSemaphoreGive(xBinarySemaphoreInternet);
+                break;
+            }
+            default:
+                break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
-
-    // STA Mode
-    if (connecting)
-    {
-      if (WiFi.status() == WL_CONNECTED)
-      {
-        Serial.print("STA IP address: ");
-        Serial.println(WiFi.localIP());
-        isWifiConnected = true; // Internet access
-
-        xSemaphoreGive(xBinarySemaphoreInternet);
-
-        isAPMode = false;
-        connecting = false;
-      }
-      else if (millis() - connect_start_ms > 10000)
-      { // timeout 10s
-        Serial.println("WiFi connect failed! Back to AP.");
-        startAP();
-        setupServer();
-        connecting = false;
-        isWifiConnected = false;
-      }
-    }
-
-    vTaskDelay(20); // avoid watchdog reset
-  }
 }

@@ -7,5 +7,5 @@ String ssid = "ESP32-2313767!!!";
 String password = "12345678";
 String wifi_ssid = "2313767";
 String wifi_password = "12345678";
-boolean isWifiConnected = false;
+std::atomic<bool> isWifiConnected{false};
 SemaphoreHandle_t xBinarySemaphoreInternet = xSemaphoreCreateBinary();

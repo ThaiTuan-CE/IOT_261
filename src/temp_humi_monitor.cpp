@@ -20,6 +20,46 @@ void temp_humi_monitor(void *pvParameters)
     lcd.print("Waiting data...");
 
     TickType_t lastWakeTime = xTaskGetTickCount();
+    // true: Kiem thu Bai 2 va Bai 3
+// false: Su dung cam bien that
+const bool TEST_MODE = true;
+
+// Kich ban nhiet do - Exercise 2
+const float testTemp[] = {
+    28.0f,
+    32.0f,
+    37.0f,
+    42.0f,
+    28.0f,
+    32.0f,
+    37.0f,
+    42.0f,
+    28.0f,
+    32.0f,
+    28.0f
+};
+
+// Kich ban do am - Exercise 3
+const float testHum[] = {
+    55.0f,
+    25.0f,
+    30.5f,
+    31.2f,
+    65.0f,
+    59.8f,
+    58.9f,
+    75.0f,
+    69.5f,
+    68.9f,
+    55.0f
+};
+
+const int HOLD_SAMPLES = 8;
+
+const int NUM_STAGES =
+    sizeof(testHum) / sizeof(testHum[0]);
+
+unsigned long sampleIndex = 0;
 
     while (1)
     {
@@ -36,11 +76,32 @@ void temp_humi_monitor(void *pvParameters)
         }
         else
         {
+            if (TEST_MODE)
+{
+    int stage = (sampleIndex / HOLD_SAMPLES)
+                % NUM_STAGES;
+
+    temperature = testTemp[stage];
+    humidity = testHum[stage];
+
+    if (sampleIndex % HOLD_SAMPLES == 0)
+    {
+        Serial.printf(
+            "\n[TEST %02d] Temp: %.2f C | Hum: %.2f %%\n",
+            stage + 1,
+            temperature,
+            humidity
+        );
+    }
+
+    sampleIndex++;
+}
             // Cap nhat gia tri tho
             glob_temperature = temperature;
             glob_humidity = humidity;
 
             // Them mau vao circular buffer
+           // temperature =  28 + random(0, 1300) / 100.0;
             addSample(temperature, humidity);
 
             float t_avg, h_avg;
