@@ -5,6 +5,7 @@
 #include <esp_wifi.h>
 #include <WebServer.h>
 #include "sensor_avg.h"
+#include "published_snapshot.h"
 #include "temp_humi_monitor.h"
 #include "global.h"
 #include "tinyml.h"
@@ -74,7 +75,7 @@ static void rememberProfile(const String &name, const String &pass) {
 }
 static void loadProfiles() {
     profileCount=0;
-    if (!initConfigStorage()) { historySaved=false; return; }
+    if (!initConfigStorage()) return;
     if (LittleFS.exists(PROFILES_FILE)) {
         File f=LittleFS.open(PROFILES_FILE,"r");
         DynamicJsonDocument doc(4096);
@@ -183,13 +184,21 @@ static const char *dashboardPage()
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f2f5fa;color:#142238;font:15px/1.5 system-ui,Arial,sans-serif}main{max-width:980px;margin:auto;padding:20px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}h1{font-size:clamp(21px,4vw,30px);margin:0}h2{font-size:17px;margin:0 0 14px}small,.muted{color:#64748b}section,details{background:white;border:1px solid #e2e8f0;border-radius:18px;padding:18px;margin-bottom:15px;box-shadow:0 3px 12px #14223808}summary{cursor:pointer;font-weight:700}summary+div{padding-top:16px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.metric{background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:14px}.value{font-size:clamp(24px,5vw,34px);font-weight:750;overflow-wrap:anywhere}.badge{border-radius:20px;padding:6px 10px;background:#e2e8f0;font-size:12px;font-weight:700}.good{color:#15803d}.warn{color:#b45309}.danger{color:#dc2626}.cold{color:#2563eb}.hot{color:#ea580c}.neutral{color:#15803d}.bar{height:9px;border-radius:20px;background:#e5e7eb;overflow:hidden;margin:5px 0 12px}.bar i{display:block;height:100%;width:0;transition:width .3s}.line{display:flex;justify-content:space-between;gap:10px}.stat{border-top:1px solid #e2e8f0;padding-top:12px;margin-top:10px}.stat strong{display:block}button,input{font:inherit}button{cursor:pointer;border:0;border-radius:10px;background:#2563eb;color:white;font-weight:650;padding:12px 16px}button:disabled{opacity:.5;cursor:not-allowed}button.secondary{background:#e8eef9;color:#1e40af}button.on{background:#15803d}button.reset{background:#fff;color:#b91c1c;border:1px solid #fecaca}label{display:block;color:#475569;font-weight:600;margin-bottom:4px}input{width:100%;border:1px solid #cbd5e1;border-radius:9px;padding:11px;background:#fff;color:#142238}form .grid{margin-bottom:12px}.actions{display:flex;flex-wrap:wrap;gap:9px}.msg{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:10px}.heading{display:flex;justify-content:space-between;align-items:center;gap:10px}.link{color:#2563eb;overflow-wrap:anywhere}a{color:#2563eb}@media(max-width:550px){main{padding:12px}section,details{padding:14px}.configgrid{grid-template-columns:1fr}.actions button{width:100%}}
 .wifi-list{display:grid;gap:6px;margin:10px 0;max-height:320px;overflow:auto}.wifi-row{display:flex;align-items:center;gap:10px;text-align:left;background:#f8fafc;color:#142238;border:1px solid #e2e8f0;width:100%;padding:10px 12px}.wifi-row:hover{background:#e8eef9}.wifi-row span:first-child{flex:1;overflow-wrap:anywhere;min-width:0}.wifi-row small{display:block;font-weight:400}.wifi-rssi{white-space:nowrap;font-size:12px;color:#475569}.cloud-config{margin:12px 0;padding:12px;box-shadow:none}.cloud-config summary{font-size:14px}
-.test-row{display:grid;grid-template-columns:30px repeat(3,minmax(0,1fr)) 38px;gap:6px;align-items:center;margin:6px 0}.test-row input{padding:8px;min-width:0}.test-row button{padding:8px}.test-row small{text-align:center}#testEditor select{font:inherit;padding:9px;border:1px solid #cbd5e1;border-radius:8px}#testEditor[hidden]{display:none}
+
+/* iOS-inspired, local CSS only: no Internet/CDN dependency. */
+:root{color-scheme:light;--blue:#007aff;--green:#34c759;--bg:#f2f2f7;--text:#1c1c1e;--sub:#636366;--line:#e5e5ea;--card:#fff}
+*{-webkit-tap-highlight-color:transparent}body{background:var(--bg);color:var(--text);font:16px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}main{max-width:850px;padding:28px 22px 42px}header{margin:8px 0 24px;align-items:flex-end}header small{font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}h1{font-size:clamp(27px,5.6vw,38px);letter-spacing:-.045em;line-height:1.12;font-weight:800;margin-top:6px}h2{font-size:18px;letter-spacing:-.025em;font-weight:700}section,details{background:var(--card);border:0;border-radius:23px;padding:20px;margin-bottom:16px;box-shadow:0 4px 18px #1c1c1e08}small,.muted{color:var(--sub)}.metric{background:#f2f2f7;border:0;border-radius:17px;padding:17px}.value{font-size:clamp(26px,6vw,40px);letter-spacing:-.045em;font-variant-numeric:tabular-nums;font-weight:750}.badge{background:#f2f2f7;color:#636366;font-size:12px;white-space:normal;text-align:center}.badge.good{background:#e4f6e8;color:#167a34}.badge.warn{background:#fff1d7;color:#9a5500}.badge.danger{background:#ffe8e5;color:#c62828}.line{padding:8px 0;border-bottom:1px solid var(--line);align-items:center}.stat{border-color:var(--line)}.bar{height:7px;background:#e5e5ea}.good,.neutral{color:#16863c}.danger{color:#d92d20}.warn,.hot{color:#b66a00}.cold{color:#007aff}button{background:var(--blue);border-radius:13px;padding:12px 16px}button.secondary{background:#e9e9ef;color:#007aff}button.on{background:#34c759;color:#fff}button.reset{color:#d92d20;border:0;background:#fff0ef}input{border:1px solid #e5e5ea;border-radius:12px;background:#f8f8fa;color:var(--text);padding:12px;min-width:0;font-size:16px}input:focus{outline:2px solid #007aff55;outline-offset:1px}label{color:#636366}a,.link{color:var(--blue)}.segmented{display:grid;grid-template-columns:1fr 1fr;gap:3px;background:#e9e9ed;padding:3px;border-radius:13px}.segmented button{border-radius:10px;background:transparent;color:#636366;padding:10px;font-size:14px;box-shadow:none}.segmented button.on{background:#fff;color:#1c1c1e;box-shadow:0 2px 6px #00000016;opacity:1}.segmented button:disabled:not(.on){opacity:.5}.wifi-list{gap:0;background:#f2f2f7;border-radius:15px}.wifi-row{border:0;border-bottom:1px solid #e5e5ea;border-radius:0;background:transparent;padding:13px;color:#1c1c1e}.wifi-row:last-child{border-bottom:0}.wifi-row:hover{background:#e5e5ea}.cloud-config{background:#f2f2f7;border-radius:14px}.test-row{display:grid;grid-template-columns:24px repeat(3,minmax(0,1fr)) 35px;gap:6px;align-items:center;margin:7px 0}.test-row input{padding:8px;min-width:0}.test-row button{padding:8px}.test-row small{text-align:center;font-size:11px}#testEditor[hidden]{display:none}#activeStage{font-weight:650;color:#007aff}#led1,#led2{position:relative;min-height:58px;text-align:left;padding-right:58px;background:#f2f2f7;color:#1c1c1e}#led1:after,#led2:after{content:"";position:absolute;right:12px;top:50%;transform:translateY(-50%);width:44px;height:26px;border-radius:20px;background:#c7c7cc}#led1:before,#led2:before{content:"";position:absolute;right:33px;top:50%;transform:translateY(-50%);width:22px;height:22px;border-radius:50%;background:white;z-index:1;box-shadow:0 1px 3px #0003;transition:right .2s}#led1.on:after,#led2.on:after{background:#34c759}#led1.on:before,#led2.on:before{right:14px}footer{font-size:12px;text-align:center;padding:12px 0}@media(max-width:550px){main{padding:16px 12px 32px}section,details{padding:15px;border-radius:20px}.metric{padding:12px}.grid{gap:9px}.test-row{gap:4px;grid-template-columns:18px repeat(3,minmax(0,1fr)) 30px}.test-row input{padding:7px 4px}.actions button{width:auto;flex:1 1 auto}.badge{max-width:125px}}
 </style></head><body><main>
 <header><div><small>YOLO UNO · ESP32-S3</small><h1>ESP32 IoT Dashboard</h1></div><span class="badge" id="localState">Đang kết nối</span></header>
-<section><div class="heading"><h2>Chế độ dữ liệu</h2><span class="badge" id="dataMode">Đang chờ</span></div><div class="grid"><button id="realMode" class="secondary" disabled>Cảm biến thật (REAL)</button><button id="testMode" class="secondary" disabled>Giả lập (TEST)</button></div><p id="modeMsg" class="muted" role="status">REAL: DHT20 / 2 giây · TEST: chỉnh dữ liệu trên web.</p><div class="line"><span>DHT20 (0x38)</span><strong id="dhtState">--</strong></div><div class="line"><span>LCD I2C (0x21)</span><strong id="lcdState">--</strong></div>
-<div id="testEditor" hidden style="margin-top:16px;border-top:1px solid #e2e8f0;padding-top:14px"><h2>Kịch bản kiểm thử</h2><p class="muted">Nhập một dòng để giữ giá trị cố định, hoặc nhiều dòng để chạy lặp tự động. Mỗi dòng 5–120 giây. Dữ liệu giả vẫn kích hoạt cảnh báo CoreIOT.</p><div class="actions"><button type="button" id="presetAuto" class="secondary">Danger mỗi 10 giây</button><button type="button" id="presetManual" class="secondary">Giá trị cố định</button></div><div class="test-row"><small>#</small><small>Nhiệt độ °C</small><small>Độ ẩm %</small><small>Giây</small><span></span></div><div id="testRows"></div><div class="actions"><button type="button" id="addStage" class="secondary">+ Thêm bước</button><button type="button" id="applyTest">Áp dụng &amp; chạy lại</button><button type="button" id="reloadTest" class="secondary">Đọc cấu hình</button></div><p id="testStatus" class="muted" role="status"></p><p id="activeStage" class="muted"></p><small>Kịch bản lưu trong RAM. Khi khởi động lại, thiết bị về REAL. Wi-Fi và Token vẫn lưu trong LittleFS nếu đã ghi thành công.</small></div></section>
+<section><div class="heading"><h2>Chế độ dữ liệu</h2><span class="badge" id="dataMode">Đang chờ</span></div><div class="segmented"><button id="realMode" class="secondary" disabled>Thật · REAL</button><button id="testMode" class="secondary" disabled>Giả lập · TEST</button></div><p id="modeMsg" class="muted" role="status">REAL: DHT20 / 2 giây · TEST: chỉnh dữ liệu trên web.</p><div class="line"><span>DHT20 (0x38)</span><strong id="dhtState">--</strong></div><div class="line"><span>LCD I2C (0x21)</span><strong id="lcdState">--</strong></div>
+<div id="testEditor" hidden style="margin-top:16px;border-top:1px solid #e2e8f0;padding-top:14px"><h2>Kịch bản kiểm thử</h2><p class="muted">Nhập một dòng để giữ giá trị cố định, hoặc nhiều dòng để chạy lặp tự động. Mỗi dòng 5–120 giây. Dữ liệu giả vẫn kích hoạt cảnh báo thật trên CoreIOT. Chỉ bật TEST khi demo.</p><div class="actions"><button type="button" id="presetAuto" class="secondary">Danger ~10 giây</button><button type="button" id="presetManual" class="secondary">Giá trị cố định</button></div><div class="test-row"><small>#</small><small>Nhiệt độ °C</small><small>Độ ẩm %</small><small>Giây</small><span></span></div><div id="testRows"></div><div class="actions"><button type="button" id="addStage" class="secondary">+ Thêm bước</button><button type="button" id="applyTest">Áp dụng &amp; chạy lại</button><button type="button" id="reloadTest" class="secondary">Đọc cấu hình</button></div><p id="testStatus" class="muted" role="status"></p><p id="activeStage" class="muted"></p><small>Kịch bản lưu trong RAM. Khi khởi động lại, thiết bị về REAL. Wi-Fi và Token vẫn lưu trong LittleFS nếu đã ghi thành công.</small></div></section>
+<section><div class="heading"><h2>CoreIOT Sync</h2><span class="badge" id="syncState">Đang chờ</span></div>
+<div class="line"><span>Mã mẫu MQTT</span><strong id="syncId">--</strong></div>
+<div class="line"><span>Lần gửi gần nhất</span><strong id="syncAge">--</strong></div>
+<div class="line"><span>AVG trực tiếp (local)</span><strong id="liveAvg">--</strong></div>
+<p class="muted" id="syncNote">Đang chờ dữ liệu. MQTT giữ chu kỳ 10 giây.</p></section>
 <section><h2>Giám sát môi trường <small>· AVG 10</small></h2><div class="grid"><div class="metric"><small>Nhiệt độ</small><div class="value" id="temp">--</div><div id="temp_level" class="muted">Chưa có dữ liệu</div></div><div class="metric"><small>Độ ẩm</small><div class="value" id="hum">--</div><div id="hum_level" class="muted">Chưa có dữ liệu</div></div></div></section>
-<section><div class="heading"><h2>TinyML · Thermal Comfort</h2><span id="aiState" class="badge">Đang chờ</span></div><div class="grid"><div class="metric"><small>Dự đoán</small><div class="value" id="pred">--</div></div><div class="metric"><small>Confidence</small><div class="value" id="conf">--</div></div></div><div style="margin-top:16px"><div class="line"><span>Cold</span><strong id="cold">--</strong></div><div class="bar"><i id="bcold" style="background:#3b82f6"></i></div><div class="line"><span>Neutral</span><strong id="neutral">--</strong></div><div class="bar"><i id="bneutral" style="background:#22c55e"></i></div><div class="line"><span>Hot</span><strong id="hot">--</strong></div><div class="bar"><i id="bhot" style="background:#f97316"></i></div></div><div class="grid stat"><div><small>AI input (AVG)</small><strong id="raw">--</strong></div><div><small>Inference time</small><strong id="latency">--</strong></div><div><small>Inference count</small><strong id="count">--</strong></div><div><small>Minimum free stack</small><strong id="stack">--</strong></div></div><p class="muted" style="margin-bottom:0">AI suy luận trên ESP32, không cần Internet. Sử dụng trung bình 10 mẫu (AVG).</p></section>
+<section><div class="heading"><h2>TinyML · Thermal Comfort</h2><span id="aiState" class="badge">Đang chờ</span></div><div class="grid"><div class="metric"><small>Dự đoán</small><div class="value" id="pred">--</div></div><div class="metric"><small>Confidence</small><div class="value" id="conf">--</div></div></div><div style="margin-top:16px"><div class="line"><span>Cold</span><strong id="cold">--</strong></div><div class="bar"><i id="bcold" style="background:#3b82f6"></i></div><div class="line"><span>Neutral</span><strong id="neutral">--</strong></div><div class="bar"><i id="bneutral" style="background:#22c55e"></i></div><div class="line"><span>Hot</span><strong id="hot">--</strong></div><div class="bar"><i id="bhot" style="background:#f97316"></i></div></div><div class="grid stat"><div><small>AI input (AVG 10)</small><strong id="raw">--</strong></div><div><small>Inference time</small><strong id="latency">--</strong></div><div><small>Inference count</small><strong id="count">--</strong></div><div><small>Minimum free stack</small><strong id="stack">--</strong></div></div><p class="muted" style="margin-bottom:0">AI suy luận trên ESP32, không cần Internet. Cùng nguồn AVG 10 mẫu với LCD, Dashboard và CoreIOT. Giá trị AI là tại thời điểm suy luận.</p></section>
 <section><h2>Điều khiển thiết bị</h2><div class="grid"><button id="led1" class="secondary" disabled>LED 1: --</button><button id="led2" class="secondary" disabled>LED 2: --</button></div><div id="ledMsg" class="muted"></div></section>
 <details id="settings" open><summary>Cấu hình Wi-Fi &amp; CoreIOT</summary><div>
 <p id="wifiState" class="muted">Đang kiểm tra Wi-Fi...</p><p id="savedState" class="muted">Đang kiểm tra cấu hình...</p>
@@ -200,11 +209,11 @@ static const char *dashboardPage()
 <details class="cloud-config" id="cloudConfig"><summary>Cấu hình CoreIOT <span id="cloudState" class="muted"></span></summary><div><div class="grid configgrid"><div><label for="mqttServer">MQTT Server</label><input id="mqttServer" value="app.coreiot.io" required maxlength="253"></div><div><label for="mqttPort">MQTT Port</label><input id="mqttPort" type="number" value="1883" min="1" max="65535" required></div></div><label for="mqttToken">CoreIOT Access Token</label><input id="mqttToken" type="password" maxlength="256" autocomplete="off" placeholder="Để trống để dùng Token đã lưu"></div></details>
 <div class="actions"><button id="save" type="submit" disabled>Lưu mật khẩu &amp; kết nối</button><button id="resetConfig" class="reset" type="button" disabled>Xóa toàn bộ cấu hình</button></div></form>
 <div id="msg" class="msg" role="status"></div><p id="staLink" hidden>IP Dashboard mới: <a id="ipLink" href="#"></a></p><small>Bấm mạng đã nhớ để kết nối ngay. Nếu đổi mật khẩu, nhập lại SSID và mật khẩu trong form. Chỉ lưu sau khi Wi-Fi nhận IP. Nhấn BOOT để đổi mạng; AP tắt khi STA thành công.</small></div></details>
-<footer class="muted">Cảm biến / LED: 3 giây · TinyML: REAL 5 giây / TEST 1 giây · MQTT: REAL 10 giây / TEST 1 giây</footer></main>
+<footer class="muted">REAL: lấy mẫu 2s · MQTT 10s · AI 5s | TEST: lấy mẫu 250ms · MQTT 1s · AI 1s</footer></main>
 <script>
 const $=id=>document.getElementById(id);
 const put=(id,v)=>{$(id).textContent=v;};
-async function request(url,options={}){const r=await fetch(url,{cache:'no-store',...options,signal:AbortSignal.timeout(4500)});if(!r.ok)throw Error(await r.text()||r.status);return r;}
+async function request(url,options={}){const c=new AbortController();const t=setTimeout(()=>c.abort(),6500);try{const r=await fetch(url,{cache:'no-store',...options,signal:c.signal});if(!r.ok)throw Error(await r.text()||r.status);return r;}finally{clearTimeout(t);}}
 const fixed=(v,n=2)=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(n):'--';
 const levels={normal:['Bình thường','good'],ok:['Bình thường','good'],caution:['Chú ý','warn'],warning:['Cảnh báo','warn'],dry:['Chú ý - Khô','warn'],humid:['Cảnh báo - Ẩm','warn'],danger:['Nguy hiểm','danger'],unknown:['Chưa có dữ liệu','muted']};
 function level(id,key){const [t,c]=levels[key]||levels.unknown;put(id,t);$(id).className=c;}
@@ -224,8 +233,17 @@ $('realMode').onclick=()=>changeMode(false);$('testMode').onclick=()=>changeMode
 let ledBusy=false;
 async function toggle(i){if(ledBusy)return;ledBusy=true;$('led1').disabled=$('led2').disabled=true;try{leds(await (await request('/toggle?led='+i)).json());put('ledMsg','');}catch(e){put('ledMsg','Không gửi được lệnh');}finally{ledBusy=false;$('led1').disabled=$('led2').disabled=false;}}
 $('led1').onclick=()=>toggle(1);$('led2').onclick=()=>toggle(2);
-async function pollData(){try{const d=await (await request('/sensors')).json();if(!modeBusy)renderMode(d);put('temp',fixed(d.temp)+(typeof d.temp==='number'?' °C':''));put('hum',fixed(d.hum)+(typeof d.hum==='number'?' %':''));level('temp_level',d.temp_level);level('hum_level',d.hum_level);if(!ledBusy)leds(d);put('localState','Đã kết nối ESP32');$('localState').className='badge good';}catch(e){put('localState','Mất kết nối · dữ liệu cũ');$('localState').className='badge danger';$('led1').disabled=$('led2').disabled=true;$('realMode').disabled=$('testMode').disabled=true;testConnected=false;$('applyTest').disabled=true;put('lcdState','Mất kết nối');}
-try{const a=await (await request('/ai')).json();if(!a.valid){put('aiState','Đang chờ dữ liệu mới');for(const id of ['pred','conf','cold','neutral','hot','raw','latency','count','stack'])put(id,'--');for(const k of ['cold','neutral','hot'])$('b'+k).style.width='0%';}else{put('aiState',a.age_ms>12000?'Dữ liệu cũ':'Đang hoạt động');put('pred',a.label);$('pred').className='value '+a.label.toLowerCase();put('conf',fixed(a.confidence)+'%');for(const key of ['cold','neutral','hot']){put(key,fixed(a[key])+'%');$('b'+key).style.width=Math.max(0,Math.min(100,a[key]))+'%';}put('raw',fixed(a.temperature)+'°C · '+fixed(a.humidity)+'%');put('latency',fixed(a.inference_us/1000,3)+' ms');put('count','#'+a.count);put('stack',a.stack_free+' B');}}catch(e){put('aiState','Mất kết nối · dữ liệu cũ');}finally{setTimeout(pollData,3000);}}
+function renderSync(d){
+ const synced=Number(d.sync_id)>0;
+ put('syncState',synced?'Đã gửi MQTT':'Local · chưa đồng bộ');
+ $('syncState').className='badge '+(synced?'good':'warn');
+ put('syncId',synced?'#'+d.sync_id:'--');
+ put('syncAge',typeof d.sent_age_ms==='number'?(d.sent_age_ms/1000).toFixed(1)+' giây · #'+d.last_sent_id:'Chưa gửi');
+ put('liveAvg',fixed(d.live_temp)+' °C · '+fixed(d.live_hum)+' %');
+ put('syncNote',synced?'Các ô giám sát dùng mẫu đã gửi MQTT. Đối chiếu sample_id trên CoreIOT; chưa xác nhận server đã lưu.':(!d.wifi_connected?'Wi-Fi mất kết nối: đang hiển thị AVG local.':'Chờ MQTT gửi mẫu mới hoặc mẫu cũ đã quá hạn. Hiển thị AVG local.'));
+}
+async function pollData(){try{const d=await (await request('/sensors')).json();if(!modeBusy)renderMode(d);renderSync(d);put('temp',fixed(d.temp)+(typeof d.temp==='number'?' °C':''));put('hum',fixed(d.hum)+(typeof d.hum==='number'?' %':''));level('temp_level',d.temp_level);level('hum_level',d.hum_level);if(!ledBusy)leds(d);put('localState','Đã kết nối ESP32');$('localState').className='badge good';}catch(e){put('syncState','Mất kết nối');$('syncState').className='badge danger';put('syncNote','Không đọc được ESP32; số liệu cũ.');put('localState','Mất kết nối · dữ liệu cũ');$('localState').className='badge danger';$('led1').disabled=$('led2').disabled=true;$('realMode').disabled=$('testMode').disabled=true;testConnected=false;$('applyTest').disabled=true;put('lcdState','Mất kết nối');}
+try{const a=await (await request('/ai')).json();if(!a.valid){put('aiState','Đang chờ dữ liệu mới');for(const id of ['pred','conf','cold','neutral','hot','raw','latency','count','stack'])put(id,'--');for(const k of ['cold','neutral','hot'])$('b'+k).style.width='0%';}else{put('aiState',a.age_ms>12000?'Dữ liệu cũ':'Đang hoạt động');put('pred',a.label);$('pred').className='value '+a.label.toLowerCase();put('conf',fixed(a.confidence)+'%');for(const key of ['cold','neutral','hot']){put(key,fixed(a[key])+'%');$('b'+key).style.width=Math.max(0,Math.min(100,a[key]))+'%';}put('raw',fixed(a.temperature)+'°C · '+fixed(a.humidity)+'%');put('latency',fixed(a.inference_us/1000,3)+' ms');put('count','#'+a.count);put('stack',a.stack_free+' B');}}catch(e){put('aiState','Mất kết nối · dữ liệu cũ');}finally{setTimeout(pollData,2000);}}
 const form=$('wifiForm');
 let formBusy=false,ackSent=false,gotIP=false,resetBusy=false,readyBefore=false;
 let lastIP='';
@@ -380,9 +398,24 @@ void handleToggle()
 void handleSensors()
 {
     SensorSnapshot s;
-    StaticJsonDocument<768> doc;
+    StaticJsonDocument<1024> doc;
     bool requested = getTestMode();
-    bool available = getSensorSnapshot(&s);
+    uint32_t syncId = 0;
+    bool available = getDisplaySnapshot(&s, &syncId);
+    PublishedSnapshot sent = lastPublished();
+    doc["sync_id"] = syncId;
+    doc["last_sent_id"] = sent.id;
+    if (sent.id) doc["sent_age_ms"] = uint32_t(millis() - sent.sentMs);
+    else doc["sent_age_ms"] = nullptr;
+    doc["wifi_connected"] = isWifiConnected.load();
+    SensorSnapshot live;
+    if (getSensorSnapshot(&live)) {
+        doc["live_temp"] = live.temperature;
+        doc["live_hum"] = live.humidity;
+    } else {
+        doc["live_temp"] = nullptr;
+        doc["live_hum"] = nullptr;
+    }
     bool ready = available && s.testMode == requested;
     doc["test_mode"] = requested;
     doc["lcd_available"] = isLcdAvailable();
@@ -423,6 +456,7 @@ static void handleSensorMode()
         return;
     }
     setTestMode(mode == "test");
+    Serial.printf("[WEB][MODE] Requested %s\n", mode == "test" ? "TEST" : "REAL");
     server.sendHeader("Cache-Control", "no-store");
     server.send(200,"application/json","{\"accepted\":true}");
 }
@@ -459,6 +493,8 @@ static void handleTestPlanPost() {
         p.stages[p.count++]={v["temperature"].as<float>(),v["humidity"].as<float>(),(uint16_t)sec};
     }
     if(!setTestPlan(p)) {server.send(400,"text/plain","Temperature -20..80, humidity 0..100, duration 5..120");return;}
+    Serial.printf("[WEB][TEST] Applied %u stage(s)\n", (unsigned)p.count);
+    for (uint8_t i=0;i<p.count;++i) Serial.printf("[WEB][TEST] Step %u: T=%.2f C H=%.2f %% duration=%us\n", (unsigned)(i+1),p.stages[i].temperature,p.stages[i].humidity,(unsigned)p.stages[i].seconds);
     server.send(200,"application/json","{\"accepted\":true}");
 }
 
@@ -533,13 +569,10 @@ void handleConnect()
     DeviceConfig candidate;
     candidate.wifi_ssid = server.arg("ssid");
     candidate.wifi_pass = server.arg("pass");
-    const int remembered = profileIndex(candidate.wifi_ssid);
-    const bool reuseKnown = server.arg("useKnown") == "1" ||
-                            (candidate.wifi_pass.isEmpty() && remembered >= 0);
-    if (reuseKnown) {
-        if (remembered < 0) { server.send(409,"text/plain","Unknown saved network"); return; }
-        candidate.wifi_pass = profiles[remembered].pass;
-        Serial.println("[WIFI] Reusing remembered password");
+    if (server.arg("useKnown") == "1") {
+        int i=profileIndex(candidate.wifi_ssid);
+        if(i<0) { server.send(409,"text/plain","Unknown saved network"); return; }
+        candidate.wifi_pass=profiles[i].pass;
     }
     candidate.coreiot_server = server.arg("mqttServer");
     candidate.coreiot_server.trim();

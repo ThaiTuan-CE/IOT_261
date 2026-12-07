@@ -1,5 +1,6 @@
 #include "temp_humi_monitor.h"
 #include "sensor_avg.h"
+#include "published_snapshot.h"
 #include "global.h"
 #include <Wire.h>
 #include <atomic>
@@ -14,11 +15,19 @@ int getDhtError() { return dhtError.load(); }
 static std::atomic<int> activeStage{-1};
 static portMUX_TYPE planMux = portMUX_INITIALIZER_UNLOCKED;
 static TestPlan testPlan = {{
-    {25,50,5},{48,55,5},{25,50,5},{28,90,5},
-    {25,50,5},{48,90,5},{25,50,5},{46,55,5},
-    {25,50,5},{28,95,5},{25,50,5},{49,95,5}
-},12,1};
-
+    {18, 55, 10},  // COLD
+    {25, 55, 10},  // NEUTRAL
+    {28, 55, 10},  // Comfort boundary
+    {32, 55, 10},  // CAUTION
+    {37, 65, 10},  // WARNING + HUMID
+    {48, 55, 10},  // TEMP DANGER
+    {25, 55, 10},  // RECOVERY
+    {25, 90, 10},  // HUM DANGER
+    {25, 55, 10},  // RECOVERY
+    {28, 20, 10},  // DRY
+    {48, 90, 10},  // BOTH DANGER
+    {25, 55, 10}   // RECOVERY
+}, 12, 1};
 bool getTestMode() { return requestedTest.load(); }
 void setTestMode(bool enabled) { requestedTest.store(enabled); }
 bool isLcdAvailable() { return lcdAvailable.load(); }
@@ -109,6 +118,7 @@ void temp_humi_monitor(void *pvParameters) {
     uint8_t stage=0;
     uint32_t stageStart=millis(), lastPrint=millis()-1000, lastLCDProbe=millis();
     int lastStage=-1;
+    int lastError=INT32_MIN;
     Serial.printf("[MODE] %s\n",test?"TEST":"REAL");
     while(1) {
         uint32_t started=millis();
@@ -116,7 +126,7 @@ void temp_humi_monitor(void *pvParameters) {
         TestPlan updated{}; getTestPlan(updated);
         if(next!=test || (next && updated.revision!=plan.revision)) {
             test=next; plan=updated; stage=0; lastStage=-1;
-            stageStart=millis(); hadSample=false; activeStage.store(-1);
+            stageStart=millis(); hadSample=false; activeStage.store(-1); lastError=INT32_MIN;
             resetSensorAverage(test);
             glob_temperature=glob_humidity=NAN;
             Serial.printf("[MODE] %s - AVG reset, plan revision %lu\n",test?"TEST":"REAL",(unsigned long)plan.revision);
@@ -158,13 +168,24 @@ void temp_humi_monitor(void *pvParameters) {
             lastPrint=millis();
             float ta,ha;
             if(valid && getAverage(&ta,&ha)) {
-                Serial.printf("[%s] RAW T: %.2f H: %.2f | AVG T: %.2f H: %.2f\n",test?"TEST":"REAL",t,h,ta,ha);
+                if (test) Serial.printf("[TEST %u/%u] ", (unsigned)(stage+1),(unsigned)plan.count);
+                else Serial.print("[REAL] ");
+                Serial.printf("[RAW] Temp: %.2f C | Hum: %.2f %% || [AVG] Temp: %.2f C | Hum: %.2f %%\n",t,h,ta,ha);
+                if (!test && lastError != 0) { Serial.println("[DHT20] Valid sample received"); lastError=0; }
+                SensorSnapshot display;
+                if (getDisplaySnapshot(&display)) { ta = display.temperature; ha = display.humidity; }
                 char line[24];
                 snprintf(line,sizeof(line),"%c T:%6.2f C",test?'T':'R',ta); lcdLine(0,line);
                 snprintf(line,sizeof(line),"%c H:%6.2f %%",test?'T':'R',ha); lcdLine(1,line);
             } else {
-                // DHT20 error: Serial log disabled
-                lcdLine(0,"REAL: DHT error"); lcdLine(1,"Check I2C wires");
+                if (!test) {
+                    const int err=dhtError.load();
+                    if (err != lastError) {
+                        Serial.printf("[DHT20] No valid sample, status=%d (REAL waits; TEST available)\n",err);
+                        lastError=err;
+                    }
+                    lcdLine(0,"REAL: No data"); lcdLine(1,"Check DHT20");
+                }
             }
         }
         // Poll mode at <= 100 ms during idle rather than blocking for 2 s.

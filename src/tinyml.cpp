@@ -1,6 +1,7 @@
 #include "tinyml.h"
 #include "global.h"
 #include "sensor_avg.h"
+#include "published_snapshot.h"
 #include "temp_humi_monitor.h"
 #include "thermal_comfort_model.h"
 #include <math.h>
@@ -22,6 +23,7 @@ namespace {
     portMUX_TYPE resultMux = portMUX_INITIALIZER_UNLOCKED;
     TinyMLResult latestResult{};
     uint32_t resultGeneration = 0;
+    uint32_t resultSampleId = 0;
 }
 
 bool getTinyMLResult(TinyMLResult &out)
@@ -29,10 +31,12 @@ bool getTinyMLResult(TinyMLResult &out)
     portENTER_CRITICAL(&resultMux);
     out = latestResult;
     uint32_t generation = resultGeneration;
+    uint32_t sampleId = resultSampleId;
     portEXIT_CRITICAL(&resultMux);
     SensorSnapshot s;
-    return out.valid && getSensorSnapshot(&s) &&
-           s.testMode == getTestMode() && s.generation == generation;
+    uint32_t currentId = 0;
+    return out.valid && getDisplaySnapshot(&s, &currentId) &&
+           s.testMode == getTestMode() && s.generation == generation && currentId == sampleId;
 }
 
 void setupTinyML()
@@ -68,9 +72,10 @@ void tiny_ml_task(void *pvParameters)
     setupTinyML();
     if (!tinyml_ready) { vTaskDelete(NULL); return; }
     while (1) {
-        // AVG inputs; TEST follows rapid changes, REAL retains 5 s interval.
+        // Filtered AVG inputs; TEST follows rapid changes, REAL retains 5 s interval.
         SensorSnapshot s;
-        if (!getSensorSnapshot(&s) || s.testMode != getTestMode()) {
+        uint32_t sampleId = 0;
+        if (!getDisplaySnapshot(&s, &sampleId) || s.testMode != getTestMode()) {
             vTaskDelay(pdMS_TO_TICKS(1000)); continue;
         }
         float temperature = s.temperature;
@@ -105,13 +110,22 @@ void tiny_ml_task(void *pvParameters)
         result.inferenceUs = elapsed;
         result.updatedMs = millis();
         result.stackFree = uxTaskGetStackHighWaterMark(NULL);
+        SensorSnapshot check;
+        uint32_t checkId = 0;
+        if (!getDisplaySnapshot(&check, &checkId) || checkId != sampleId || check.generation != s.generation || getTestMode() != s.testMode) {
+            vTaskDelay(pdMS_TO_TICKS(20)); continue;
+        }
         // Publish one coherent POD snapshot; never invoke the model in WebServer.
         portENTER_CRITICAL(&resultMux);
         latestResult = result;
         resultGeneration = s.generation;
+        resultSampleId = sampleId;
         portEXIT_CRITICAL(&resultMux);
         Serial.println("\n========== TINYML ==========");
         Serial.printf("Inference: #%lu\n", (unsigned long)result.inferenceCount);
+        Serial.printf("Source: %s | Input: AVG 10\n", s.testMode ? "TEST" : "REAL");
+        if (sampleId) Serial.printf("[SYNC] MQTT sample #%lu\n", (unsigned long)sampleId);
+        else Serial.println("[SYNC] Local AVG (waiting for MQTT)");
         Serial.printf("Temperature: %.2f C\nHumidity: %.2f %%\n", temperature, humidity);
         Serial.printf("Cold: %.2f %%\nNeutral: %.2f %%\nHot: %.2f %%\n", result.cold*100, result.neutral*100, result.hot*100);
         Serial.printf("Prediction: %s\nConfidence: %.2f %%\n", labels[predicted], output->data.f[predicted]*100);
@@ -126,7 +140,8 @@ void tiny_ml_task(void *pvParameters)
             vTaskDelay(pdMS_TO_TICKS(100));
             if (getTestMode() != s.testMode) break;
             SensorSnapshot next;
-            if (getSensorSnapshot(&next) && next.generation != s.generation) break;
+            uint32_t nextId = 0;
+            if (!getDisplaySnapshot(&next, &nextId) || nextId != sampleId || next.generation != s.generation) break;
         }
     }
 }
