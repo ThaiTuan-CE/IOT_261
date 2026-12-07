@@ -8,7 +8,7 @@ static int buf_idx = 0, buf_count = 0;
 SemaphoreHandle_t xSensorMutex = NULL;
 
 // Exercise 5: one consistent snapshot for WebServer and MQTT.
-static SensorSnapshot latest = {0, 0, "unknown", "unknown", 0, 0};
+static SensorSnapshot latest = {0, 0, "unknown", "unknown", 0, 0, 0, 0, false, 0};
 static constexpr float T_CAUTION = 30.0f;
 static constexpr float T_WARNING = 35.0f;
 static constexpr float T_DANGER = 40.0f;
@@ -25,10 +25,10 @@ static const char *tempLevel(float t) {
 }
 
 enum HumidityLevel { HUM_DRY, HUM_OK, HUM_HUMID, HUM_DANGER, HUM_UNKNOWN };
+static HumidityLevel previous = HUM_UNKNOWN;
 
 // Only the sensor writer calls this, while holding xSensorMutex.
 static const char *humLevel(float h) {
-    static HumidityLevel previous = HUM_UNKNOWN;
     static const char *const names[] = {"dry", "ok", "humid", "danger", "unknown"};
     HumidityLevel current;
     if (h >= H_DANGER || (previous == HUM_DANGER && h >= H_DANGER - H_HYST)) {
@@ -42,6 +42,17 @@ static const char *humLevel(float h) {
     }
     previous = current;
     return names[current];
+}
+
+void resetSensorAverage(bool testMode) {
+    xSemaphoreTake(xSensorMutex, portMAX_DELAY);
+    buf_idx = buf_count = 0;
+    previous = HUM_UNKNOWN;
+    latest.temp_level = latest.hum_level = "unknown";
+    latest.testMode = testMode;
+    ++latest.generation;
+    // Keep event counters monotonic for the MQTT task.
+    xSemaphoreGive(xSensorMutex);
 }
 
 void addSample(float t, float h) {
@@ -59,6 +70,8 @@ void addSample(float t, float h) {
 
     const char *oldTemp = latest.temp_level;
     const char *oldHum = latest.hum_level;
+    latest.rawTemperature = t;
+    latest.rawHumidity = h;
     latest.temperature = sumT / buf_count;
     latest.humidity = sumH / buf_count;
     latest.temp_level = tempLevel(latest.temperature);

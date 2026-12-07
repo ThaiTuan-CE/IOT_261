@@ -1,5 +1,7 @@
 #include "tinyml.h"
 #include "global.h"
+#include "sensor_avg.h"
+#include "temp_humi_monitor.h"
 #include "thermal_comfort_model.h"
 #include <math.h>
 #include <Chirale_TensorFlowLite.h>
@@ -19,14 +21,18 @@ namespace {
     const char *labels[] = {"COLD", "NEUTRAL", "HOT"};
     portMUX_TYPE resultMux = portMUX_INITIALIZER_UNLOCKED;
     TinyMLResult latestResult{};
+    uint32_t resultGeneration = 0;
 }
 
 bool getTinyMLResult(TinyMLResult &out)
 {
     portENTER_CRITICAL(&resultMux);
     out = latestResult;
+    uint32_t generation = resultGeneration;
     portEXIT_CRITICAL(&resultMux);
-    return out.valid;
+    SensorSnapshot s;
+    return out.valid && getSensorSnapshot(&s) &&
+           s.testMode == getTestMode() && s.generation == generation;
 }
 
 void setupTinyML()
@@ -62,10 +68,14 @@ void tiny_ml_task(void *pvParameters)
     setupTinyML();
     if (!tinyml_ready) { vTaskDelete(NULL); return; }
     while (1) {
-        // Preserve existing RAW input and five-second inference interval.
-        float temperature = glob_temperature;
-        float humidity = glob_humidity;
-        if (!isfinite(temperature) || !isfinite(humidity) || humidity <= 0 || humidity > 100) {
+        // AVG inputs; TEST follows rapid changes, REAL retains 5 s interval.
+        SensorSnapshot s;
+        if (!getSensorSnapshot(&s) || s.testMode != getTestMode()) {
+            vTaskDelay(pdMS_TO_TICKS(1000)); continue;
+        }
+        float temperature = s.temperature;
+        float humidity = s.humidity;
+        if (!isfinite(temperature) || !isfinite(humidity) || humidity < 0 || humidity > 100) {
             vTaskDelay(pdMS_TO_TICKS(1000)); continue;
         }
         input->data.f[0] = temperature;
@@ -98,6 +108,7 @@ void tiny_ml_task(void *pvParameters)
         // Publish one coherent POD snapshot; never invoke the model in WebServer.
         portENTER_CRITICAL(&resultMux);
         latestResult = result;
+        resultGeneration = s.generation;
         portEXIT_CRITICAL(&resultMux);
         Serial.println("\n========== TINYML ==========");
         Serial.printf("Inference: #%lu\n", (unsigned long)result.inferenceCount);
@@ -108,6 +119,14 @@ void tiny_ml_task(void *pvParameters)
         Serial.printf("WiFi connected: %s\n", isWifiConnected.load() ? "YES" : "NO");
         Serial.printf("Free stack minimum: %u bytes\n", (unsigned)result.stackFree);
         Serial.println("============================");
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        // Poll mode/revision so switching to TEST is responsive.
+        const uint32_t period = s.testMode ? 1000U : 5000U;
+        const uint32_t beginWait = millis();
+        while (millis() - beginWait < period) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            if (getTestMode() != s.testMode) break;
+            SensorSnapshot next;
+            if (getSensorSnapshot(&next) && next.generation != s.generation) break;
+        }
     }
 }

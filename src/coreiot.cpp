@@ -3,6 +3,7 @@
 #include "global.h"
 #include "tinyml.h"
 #include "led_control.h"
+#include "temp_humi_monitor.h"
 
 WiFiClient espClient;
 PubSubClient client(espClient);
@@ -15,9 +16,10 @@ static uint16_t mqttPort = 1883;
 static uint32_t mqttSession = 0;
 static const char *TELEMETRY_TOPIC = "v1/devices/me/telemetry";
 static const unsigned long PUBLISH_INTERVAL = 10000;
+static const unsigned long TEST_PUBLISH_INTERVAL = 1000;
 static const unsigned long MAX_BACKOFF = 30000;
 static bool ledAttributesValid = false;
-static bool lastLed1 = false, lastLed2 = false;
+static bool lastLed1 = false, lastLed2 = false, lastTestMode = false;
 static unsigned long lastLedPublishAttempt = 0;
 
 static bool wifiReady()
@@ -56,17 +58,20 @@ static void publishLedStatesIfChanged()
     if (!wifiReady() || !client.connected()) return;
     bool a, b;
     if (!getLedStates(a, b)) return;
-    if (ledAttributesValid && a == lastLed1 && b == lastLed2) return;
+    bool test = getTestMode();
+    if (ledAttributesValid && a == lastLed1 && b == lastLed2 && test == lastTestMode) return;
     if (millis() - lastLedPublishAttempt < 1000) return;
     lastLedPublishAttempt = millis();
-    StaticJsonDocument<128> doc;
+    StaticJsonDocument<192> doc;
     doc["led1_state"] = a;
     doc["led2_state"] = b;
-    char json[96];
+    doc["test_mode"] = test;
+    char json[128];
     serializeJson(doc, json, sizeof(json));
     if (client.publish("v1/devices/me/attributes", json)) {
         lastLed1 = a;
         lastLed2 = b;
+        lastTestMode = test;
         ledAttributesValid = true;
         Serial.printf("[MQTT][LED] %s\n", json);
     }
@@ -99,6 +104,19 @@ void callback(char* topic, byte* payload, unsigned int length)
         return;
     }
     const char *method = doc["method"] | "";
+    if (!strcmp(method,"getTestMode") || !strcmp(method,"setTestMode")) {
+        if (!strcmp(method,"setTestMode")) {
+            bool test;
+            if (!parseLedValue(doc["params"],test)) {
+                client.publish(responseTopic.c_str(),"{\"error\":\"Invalid mode\"}");
+                return;
+            }
+            setTestMode(test);
+            Serial.printf("[RPC] Test mode requested: %s\n",test?"TEST":"REAL");
+        }
+        client.publish(responseTopic.c_str(),getTestMode()?"true":"false");
+        return;
+    }
     uint8_t led = 0;
     bool write = false;
     if (!strcmp(method, "setLed1") || !strcmp(method, "setStateLED")) { led = 1; write = true; }
@@ -184,6 +202,8 @@ void coreiot_task(void *pvParameters)
         Serial.printf("[MQTT] Server: %s:%u\n", mqttHost.c_str(), (unsigned)mqttPort);
 
         unsigned long lastPublish = millis() - PUBLISH_INTERVAL;
+        bool publishedGeneration = false;
+        uint32_t lastGeneration = 0;
         unsigned long lastReconnect = millis();
         unsigned long retryWait = 0;
         unsigned long backoff = 1000;
@@ -210,6 +230,7 @@ void coreiot_task(void *pvParameters)
                         backoff = 1000;
                         retryWait = 0;
                         lastPublish = millis() - PUBLISH_INTERVAL;
+                        publishedGeneration = false;
                     }
                     else
                     {
@@ -235,17 +256,19 @@ void coreiot_task(void *pvParameters)
             publishLedStatesIfChanged();
 
             SensorSnapshot data;
-            if (!getSensorSnapshot(&data))
+            if (!getSensorSnapshot(&data) || data.testMode != getTestMode())
             {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
-            if (millis() - lastPublish >= PUBLISH_INTERVAL)
+            const unsigned long interval = data.testMode ? TEST_PUBLISH_INTERVAL : PUBLISH_INTERVAL;
+            if (!publishedGeneration || data.generation != lastGeneration || millis() - lastPublish >= interval)
             {
                 String payload = "{\"temperature\":" + String(data.temperature, 2) +
                     ",\"humidity\":" + String(data.humidity, 2) +
                     ",\"temp_level\":\"" + String(data.temp_level) +
-                    "\",\"hum_level\":\"" + String(data.hum_level) + "\"}";
+                    "\",\"hum_level\":\"" + String(data.hum_level) +
+                    "\",\"sensor_mode\":\"" + String(data.testMode?"test":"real") + "\"}";
                 if (!wifiReady()) break;
                 if (client.publish(TELEMETRY_TOPIC, payload.c_str()))
                     Serial.printf("[MQTT][%lu ms] Telemetry: %s\n", millis(), payload.c_str());
@@ -259,6 +282,8 @@ void coreiot_task(void *pvParameters)
                     continue;
                 }
                 lastPublish = millis();
+                lastGeneration = data.generation;
+                publishedGeneration = true;
             }
             if (sentTempDanger < data.tempDangerCount)
             {
