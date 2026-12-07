@@ -1,351 +1,293 @@
 #include "coreiot.h"
 #include "sensor_avg.h"
 #include "global.h"
-
-// ----------- CONFIGURATION -----------
-const char* coreIOT_Server = "app.coreiot.io";
-const char* coreIOT_Token = "uwavo5f7rzgrep1z0wkj";
-const int mqttPort = 1883;
-// -------------------------------------
+#include "tinyml.h"
+#include "led_control.h"
 
 WiFiClient espClient;
 PubSubClient client(espClient);
 
-static const char* TELEMETRY_TOPIC =
-    "v1/devices/me/telemetry";
-
+// These strings belong to the MQTT task only. Keep the host string alive
+// because PubSubClient stores its c_str() pointer.
+static String mqttHost;
+static String mqttToken;
+static uint16_t mqttPort = 1883;
+static uint32_t mqttSession = 0;
+static const char *TELEMETRY_TOPIC = "v1/devices/me/telemetry";
 static const unsigned long PUBLISH_INTERVAL = 10000;
 static const unsigned long MAX_BACKOFF = 30000;
+static bool ledAttributesValid = false;
+static bool lastLed1 = false, lastLed2 = false;
+static unsigned long lastLedPublishAttempt = 0;
 
-
-// Kiem tra WiFi
 static bool wifiReady()
 {
-    return isWifiConnected &&
+    return isWifiConnected.load() && wifiSession.load() == mqttSession &&
            WiFi.status() == WL_CONNECTED;
 }
 
-
-// Ket noi MQTT mot lan
 void reconnect()
 {
-    if (!wifiReady() || client.connected())
-        return;
-
+    if (!wifiReady() || client.connected()) return;
     Serial.println("[MQTT] Attempting connection...");
-
     String clientId = "YoloUNO-" + WiFi.macAddress();
-
-    if (client.connect(clientId.c_str(),
-                       coreIOT_Token, NULL))
+    if (client.connect(clientId.c_str(), mqttToken.c_str(), NULL))
     {
         Serial.println("[MQTT] Connected to CoreIOT!");
-
-        client.subscribe("v1/devices/me/rpc/request/+");
-    }
-    else
-    {
-        Serial.printf("[MQTT] Failed, rc=%d\n",
-                      client.state());
-    }
-}
-
-
-// Xu ly RPC - giu chuc nang cua thay
-void callback(char* topic,
-              byte* payload,
-              unsigned int length)
-{
-    Serial.printf("[RPC] Topic: %s\n", topic);
-
-    StaticJsonDocument<256> doc;
-
-    DeserializationError error =
-        deserializeJson(doc, payload, length);
-
-    if (error)
-    {
-        Serial.println("[RPC] Invalid JSON");
-        return;
-    }
-
-    const char* method = doc["method"];
-
-    if (method == NULL)
-        return;
-
-    if (strcmp(method, "setStateLED") == 0)
-    {
-        const char* params = doc["params"];
-
-        if (params == NULL)
+        if (!client.subscribe("v1/devices/me/rpc/request/+")) {
+            Serial.println("[RPC] Subscribe failed; reconnecting");
+            client.disconnect();
+            espClient.stop();
             return;
-
-        if (strcmp(params, "ON") == 0)
-        {
-            Serial.println("Device turned ON.");
-            // TODO
         }
-        else
-        {
-            Serial.println("Device turned OFF.");
-            // TODO
-        }
+        ledAttributesValid = false;
+        lastLedPublishAttempt = millis() - 1000;
     }
     else
     {
-        Serial.printf("[RPC] Unknown method: %s\n",
-                      method);
+        Serial.printf("[MQTT] Failed, rc=%d\n", client.state());
     }
 }
 
+// Publish actual commanded LED states as client-side attributes.
+// Called only by the MQTT task, never by the WebServer task.
+static void publishLedStatesIfChanged()
+{
+    if (!wifiReady() || !client.connected()) return;
+    bool a, b;
+    if (!getLedStates(a, b)) return;
+    if (ledAttributesValid && a == lastLed1 && b == lastLed2) return;
+    if (millis() - lastLedPublishAttempt < 1000) return;
+    lastLedPublishAttempt = millis();
+    StaticJsonDocument<128> doc;
+    doc["led1_state"] = a;
+    doc["led2_state"] = b;
+    char json[96];
+    serializeJson(doc, json, sizeof(json));
+    if (client.publish("v1/devices/me/attributes", json)) {
+        lastLed1 = a;
+        lastLed2 = b;
+        ledAttributesValid = true;
+        Serial.printf("[MQTT][LED] %s\n", json);
+    }
+}
 
-// Cau hinh MQTT
+static bool parseLedValue(JsonVariantConst value, bool &on)
+{
+    if (value.is<bool>()) { on = value.as<bool>(); return true; }
+    if (value.is<int>()) {
+        int n = value.as<int>();
+        if (n == 0 || n == 1) { on = n == 1; return true; }
+    }
+    if (value.is<const char*>()) {
+        const char *str = value.as<const char*>();
+        if (!strcmp(str, "ON") || !strcmp(str, "true") || !strcmp(str, "1")) { on = true; return true; }
+        if (!strcmp(str, "OFF") || !strcmp(str, "false") || !strcmp(str, "0")) { on = false; return true; }
+    }
+    return false;
+}
+
+void callback(char* topic, byte* payload, unsigned int length)
+{
+    const char *prefix = "v1/devices/me/rpc/request/";
+    if (strncmp(topic, prefix, strlen(prefix)) != 0 || !wifiReady()) return;
+    // Copy the request ID before publishing (PubSubClient uses a shared buffer).
+    String responseTopic = String("v1/devices/me/rpc/response/") + (topic + strlen(prefix));
+    StaticJsonDocument<256> doc;
+    if (deserializeJson(doc, payload, length)) {
+        client.publish(responseTopic.c_str(), "{\"error\":\"Invalid JSON\"}");
+        return;
+    }
+    const char *method = doc["method"] | "";
+    uint8_t led = 0;
+    bool write = false;
+    if (!strcmp(method, "setLed1") || !strcmp(method, "setStateLED")) { led = 1; write = true; }
+    else if (!strcmp(method, "setLed2")) { led = 2; write = true; }
+    else if (!strcmp(method, "getLed1")) led = 1;
+    else if (!strcmp(method, "getLed2")) led = 2;
+    else {
+        client.publish(responseTopic.c_str(), "{\"error\":\"Unknown method\"}");
+        return;
+    }
+    if (write) {
+        bool on;
+        if (!parseLedValue(doc["params"], on)) {
+            client.publish(responseTopic.c_str(), "{\"error\":\"Invalid LED value\"}");
+            return;
+        }
+        if (!setLedState(led, on)) {
+            client.publish(responseTopic.c_str(), "{\"error\":\"LED busy\"}");
+            return;
+        }
+    }
+    bool a, b;
+    if (!getLedStates(a, b)) {
+        client.publish(responseTopic.c_str(), "{\"error\":\"LED busy\"}");
+        return;
+    }
+    bool state = led == 1 ? a : b;
+    Serial.printf("[RPC] %s -> LED%u %s\n", method, (unsigned)led, state ? "ON" : "OFF");
+    // Boolean response for two-way RPC (including getLed1/getLed2).
+    client.publish(responseTopic.c_str(), state ? "true" : "false");
+}
+
 void setup_coreiot()
 {
-    client.setServer(coreIOT_Server, mqttPort);
     client.setCallback(callback);
-
     client.setSocketTimeout(2);
     client.setKeepAlive(30);
+    if (!client.setBufferSize(512))
+        Serial.println("[MQTT] Buffer allocation failed!");
 }
 
-
-// Gui canh bao danger
-static bool publishAlarm(const char* alarmType,
-                         uint32_t eventId)
+static bool publishAlarm(const char* alarmType, uint32_t eventId)
 {
-    if (!wifiReady() || !client.connected())
-        return false;
-
-    String payload =
-        "{\"alarm\":\"" + String(alarmType) +
-        "\",\"alarm_event_id\":" + String(eventId) +
-        "}";
-
-    bool success = client.publish(
-        TELEMETRY_TOPIC,
-        payload.c_str()
-    );
-
-    if (success)
-    {
-        Serial.printf("[MQTT][ALARM] %s\n",
-                      payload.c_str());
-    }
-    else
-    {
-        Serial.println("[MQTT] Alarm publish failed");
-    }
-
+    if (!wifiReady() || !client.connected()) return false;
+    String payload = "{\"alarm\":\"" + String(alarmType) +
+                     "\",\"alarm_event_id\":" + String(eventId) + "}";
+    bool success = client.publish(TELEMETRY_TOPIC, payload.c_str());
+    if (success) Serial.printf("[MQTT][ALARM] %s\n", payload.c_str());
+    else Serial.println("[MQTT] Alarm publish failed");
     return success;
 }
 
-
-// Task MQTT - Exercise 5
 void coreiot_task(void *pvParameters)
 {
     Serial.println("[MQTT] Task started");
-
     setup_coreiot();
-
-    // So su kien da gui thanh cong
-    // Khong reset khi nhan BOOT
     uint32_t sentTempDanger = 0;
     uint32_t sentHumDanger = 0;
 
     while (1)
     {
         Serial.println("[MQTT] Waiting for semaphore...");
-
-        xSemaphoreTake(
-            xBinarySemaphoreInternet,
-            portMAX_DELAY
-        );
-
+        xSemaphoreTake(xBinarySemaphoreInternet, portMAX_DELAY);
+        mqttSession = wifiSession.load();
+        // A stale semaphore can remain after BOOT; ignore it if offline.
+        if (!wifiReady()) continue;
         Serial.println("[MQTT] Semaphore received");
 
-        unsigned long lastPublish =
-            millis() - PUBLISH_INTERVAL;
+        // Read one synchronized snapshot; RAM config also works if save failed.
+        DeviceConfig config;
+        getDeviceConfig(config);
+        if (config.coreiot_token.isEmpty() || config.coreiot_server.isEmpty() ||
+            config.coreiot_port == 0)
+        {
+            Serial.println("[MQTT] Missing configuration - use Web Settings");
+            continue;
+        }
+        if (!wifiReady()) continue;
+        mqttHost = config.coreiot_server;
+        mqttToken = config.coreiot_token;
+        mqttPort = config.coreiot_port;
+        client.setServer(mqttHost.c_str(), mqttPort);
+        Serial.printf("[MQTT] Server: %s:%u\n", mqttHost.c_str(), (unsigned)mqttPort);
 
+        unsigned long lastPublish = millis() - PUBLISH_INTERVAL;
         unsigned long lastReconnect = millis();
-
         unsigned long retryWait = 0;
         unsigned long backoff = 1000;
 
-        while (isWifiConnected)
+        while (isWifiConnected.load() && wifiSession.load() == mqttSession)
         {
-            // 1. Kiem tra WiFi
             if (!wifiReady())
             {
                 client.disconnect();
                 espClient.stop();
-
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
 
-            // 2. Ket noi MQTT va back-off
             if (!client.connected())
             {
                 if (millis() - lastReconnect >= retryWait)
                 {
                     reconnect();
-
                     lastReconnect = millis();
-
-                    if (!wifiReady())
-                        break;
-
+                    if (!wifiReady()) break;
                     if (client.connected())
                     {
                         backoff = 1000;
                         retryWait = 0;
-
-                        // Gui ngay khi vua ket noi
-                        lastPublish =
-                            millis() - PUBLISH_INTERVAL;
+                        lastPublish = millis() - PUBLISH_INTERVAL;
                     }
                     else
                     {
                         retryWait = backoff;
-
-                        Serial.printf(
-                            "[MQTT] Retry after %lu ms\n",
-                            retryWait
-                        );
-
+                        Serial.printf("[MQTT] Retry after %lu ms\n", retryWait);
                         backoff *= 2;
-
-                        if (backoff > MAX_BACKOFF)
-                            backoff = MAX_BACKOFF;
+                        if (backoff > MAX_BACKOFF) backoff = MAX_BACKOFF;
                     }
                 }
-
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
 
-            // 3. Duy tri ket noi MQTT
             if (!client.loop())
             {
                 espClient.stop();
-
                 lastReconnect = millis();
                 retryWait = 1000;
-
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
+            if (!wifiReady()) break;
+            publishLedStatesIfChanged();
 
-            if (!wifiReady())
-                break;
-
-            // 4. Lay du lieu trung binh va muc canh bao
             SensorSnapshot data;
-
             if (!getSensorSnapshot(&data))
             {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
-
-            // 5. Gui telemetry moi 10 giay
             if (millis() - lastPublish >= PUBLISH_INTERVAL)
             {
-                String payload =
-                    "{\"temperature\":" +
-                    String(data.temperature, 2) +
-
-                    ",\"humidity\":" +
-                    String(data.humidity, 2) +
-
-                    ",\"temp_level\":\"" +
-                    String(data.temp_level) +
-
-                    "\",\"hum_level\":\"" +
-                    String(data.hum_level) +
-
-                    "\"}";
-
-                if (!wifiReady())
-                    break;
-
-                if (client.publish(
-                        TELEMETRY_TOPIC,
-                        payload.c_str()))
-                {
-                    Serial.printf(
-                        "[MQTT][%lu ms] Telemetry: %s\n",
-                        millis(),
-                        payload.c_str()
-                    );
-                }
+                String payload = "{\"temperature\":" + String(data.temperature, 2) +
+                    ",\"humidity\":" + String(data.humidity, 2) +
+                    ",\"temp_level\":\"" + String(data.temp_level) +
+                    "\",\"hum_level\":\"" + String(data.hum_level) + "\"}";
+                if (!wifiReady()) break;
+                if (client.publish(TELEMETRY_TOPIC, payload.c_str()))
+                    Serial.printf("[MQTT][%lu ms] Telemetry: %s\n", millis(), payload.c_str());
                 else
                 {
                     Serial.println("[MQTT] Publish failed");
-
                     espClient.stop();
-
                     lastReconnect = millis();
                     retryWait = 1000;
-
                     vTaskDelay(pdMS_TO_TICKS(100));
                     continue;
                 }
-
                 lastPublish = millis();
             }
-
-            // 6. Gui canh bao nhiet do
             if (sentTempDanger < data.tempDangerCount)
             {
-                if (publishAlarm(
-                        "temperature_danger",
-                        sentTempDanger + 1))
-                {
-                    sentTempDanger++;
-                }
+                if (publishAlarm("temperature_danger", sentTempDanger + 1)) sentTempDanger++;
                 else
                 {
                     espClient.stop();
                     lastReconnect = millis();
                     retryWait = 1000;
-
                     vTaskDelay(pdMS_TO_TICKS(100));
                     continue;
                 }
             }
-
-            // 7. Gui canh bao do am
             if (sentHumDanger < data.humDangerCount)
             {
-                if (publishAlarm(
-                        "humidity_danger",
-                        sentHumDanger + 1))
-                {
-                    sentHumDanger++;
-                }
+                if (publishAlarm("humidity_danger", sentHumDanger + 1)) sentHumDanger++;
                 else
                 {
                     espClient.stop();
                     lastReconnect = millis();
                     retryWait = 1000;
-
                     vTaskDelay(pdMS_TO_TICKS(100));
                     continue;
                 }
             }
-
             vTaskDelay(pdMS_TO_TICKS(100));
         }
-
-        // 8. Nhan BOOT - ngat MQTT
         client.disconnect();
         espClient.stop();
-
-        Serial.println("[MQTT] Stopped - Return to AP");
-
-        // Quay lai cho semaphore
+        Serial.println("[MQTT] Stopped - waiting for Wi-Fi");
     }
 }

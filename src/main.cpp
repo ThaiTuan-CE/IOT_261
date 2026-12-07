@@ -11,43 +11,35 @@ void setup()
 {
     Serial.begin(115200);
     delay(1000);
-
     Serial.println("[SYSTEM] Starting ESP32-S3");
 
     xSensorMutex = xSemaphoreCreateMutex();
-
-    if (xSensorMutex == NULL)
+    xBinarySemaphoreInternet = xSemaphoreCreateBinary();
+    if (xSensorMutex == NULL || xBinarySemaphoreInternet == NULL ||
+        !initDeviceConfigMutex())
     {
-        Serial.println("Failed to create sensor mutex!");
+        Serial.println("[SYSTEM] Failed to create synchronization objects!");
         return;
     }
+
+    // Load configuration before any tasks are started.
+    DeviceConfig loaded;
+    bool saved = check_info_File(loaded);
+    setDeviceConfig(loaded, saved);
+    Serial.println(saved ? "[SYSTEM] Saved configuration found" :
+                           "[SYSTEM] No saved configuration - start AP");
 
     pinMode(LED1_PIN, OUTPUT);
     digitalWrite(LED1_PIN, LOW);
 
-    xTaskCreate(
-        temp_humi_monitor,
-        "Task TEMP HUMI Monitor",
-        4096, NULL, 2, NULL
-    );
-
-    xTaskCreate(
-        main_server_task,
-        "Task Main Server",
-        8192, NULL, 2, NULL
-    );
-
-    xTaskCreate(
-        tiny_ml_task,
-        "Tiny ML Task",
-        8192, NULL, 2, NULL
-    );
-
-    xTaskCreate(
-        coreiot_task,
-        "CoreIOT Task",
-        4096, NULL, 2, NULL
-    );
+    if (xTaskCreate(temp_humi_monitor, "Task TEMP HUMI Monitor", 4096, NULL, 2, NULL) != pdPASS)
+        Serial.println("[SYSTEM] Sensor task creation failed!");
+    if (xTaskCreate(main_server_task, "Task Main Server", 8192, NULL, 2, NULL) != pdPASS)
+        Serial.println("[SYSTEM] WebServer task creation failed!");
+    if (xTaskCreate(tiny_ml_task, "Tiny ML Task", 8192, NULL, 2, NULL) != pdPASS)
+        Serial.println("[SYSTEM] TinyML task creation failed!");
+    if (xTaskCreate(coreiot_task, "CoreIOT Task", 4096, NULL, 2, NULL) != pdPASS)
+        Serial.println("[SYSTEM] CoreIOT task creation failed!");
 }
 
 void loop()

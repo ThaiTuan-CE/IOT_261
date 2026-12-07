@@ -1,8 +1,13 @@
 #include "mainserver.h"
 #include <WiFi.h>
+#include <LittleFS.h>
+#include <ArduinoJson.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include "sensor_avg.h"
 #include "global.h"
+#include "tinyml.h"
+#include "led_control.h"
 #include <Adafruit_NeoPixel.h>
 Adafruit_NeoPixel strip(1, LED2_PIN, NEO_GRB + NEO_KHZ800);
 
@@ -22,7 +27,7 @@ enum class WifiState {
     WAIT_ACK, SWITCH_PENDING, STA_READY, FAILED
 };
 static WifiState wifiState = WifiState::AP_READY;
-static const unsigned long CONNECT_TIMEOUT_MS = 10000;
+static const unsigned long CONNECT_TIMEOUT_MS = 20000;
 static const unsigned long ACK_TIMEOUT_MS = 60000;
 static const unsigned long AP_GRACE_MS = 2000;
 static const unsigned long BOOT_DEBOUNCE_MS = 30;
@@ -30,535 +35,420 @@ static unsigned long success_ms = 0;
 static unsigned long ack_ms = 0;
 static String staIp;
 static String wifiError;
+static DeviceConfig pendingConfig;
+static bool autoConnect = false; // true only for startup, no browser ACK
+static bool usingSavedConfig = false;
+static bool configSaved = false;
+static unsigned long staLostSince = 0;
+static bool staLossPending = false;
 
+
+// Wi-Fi history is independent from the active /info.dat and CoreIOT token.
+// All history and scan functions are owned by main_server_task.
+static constexpr uint8_t MAX_PROFILES = 12, MAX_SCAN = 30;
+static const char *PROFILES_FILE = "/wifi_profiles.json";
+static const char *PROFILES_TEMP = "/wifi_profiles.tmp";
+struct WifiProfile { String name, pass; };
+static WifiProfile profiles[MAX_PROFILES];
+static uint8_t profileCount = 0;
+struct ScanEntry { String name; int32_t rssi; bool secured; };
+static ScanEntry scanEntries[MAX_SCAN];
+static uint8_t scanCount = 0;
+static bool scanRequested = false, scanRunning = false, scanDone = false;
+static unsigned long scanStarted = 0;
+static String scanError;
+static bool historySaved = true;
+
+static int profileIndex(const String &name) {
+    for (uint8_t i=0; i<profileCount; ++i) if (profiles[i].name == name) return i;
+    return -1;
+}
+static void rememberProfile(const String &name, const String &pass) {
+    if (name.isEmpty() || name.length()>32 || pass.length()>64) return;
+    int at=profileIndex(name);
+    // Most recently used first; evict oldest only when full.
+    if (at<0) { if (profileCount<MAX_PROFILES) ++profileCount; at=profileCount-1; }
+    for (int i=at; i>0; --i) profiles[i]=profiles[i-1];
+    profiles[0].name=name; profiles[0].pass=pass;
+}
+static void loadProfiles() {
+    profileCount=0;
+    if (!initConfigStorage()) return;
+    if (LittleFS.exists(PROFILES_FILE)) {
+        File f=LittleFS.open(PROFILES_FILE,"r");
+        DynamicJsonDocument doc(4096);
+        if (f && !deserializeJson(doc,f) && doc.is<JsonArray>()) {
+            for (JsonObject v : doc.as<JsonArray>()) {
+                String n=v["ssid"]|"", p=v["pass"]|"";
+                if (profileCount>=MAX_PROFILES) break;
+                if (!n.isEmpty() && n.length()<=32 && p.length()<=64 && profileIndex(n)<0) {
+                    profiles[profileCount].name=n; profiles[profileCount++].pass=p;
+                }
+            }
+        } else { historySaved=false; Serial.println("[WIFI] Cannot read profile history"); }
+        f.close();
+    }
+    DeviceConfig previous;
+    if (getDeviceConfig(previous)) rememberProfile(previous.wifi_ssid,previous.wifi_pass);
+    Serial.printf("[WIFI] Known profiles: %u\n",(unsigned)profileCount);
+}
+static bool saveProfiles() {
+    if (!initConfigStorage()) return false;
+    DynamicJsonDocument doc(4096);
+    JsonArray arr=doc.to<JsonArray>();
+    for(uint8_t i=0;i<profileCount;++i) {
+        JsonObject v=arr.createNestedObject(); v["ssid"]=profiles[i].name; v["pass"]=profiles[i].pass;
+    }
+    if(doc.overflowed()) return false;
+    File f=LittleFS.open(PROFILES_TEMP,"w");
+    if(!f) return false;
+    size_t expected=measureJson(doc), written=serializeJson(doc,f);
+    f.flush(); f.close();
+    if(written!=expected || !LittleFS.rename(PROFILES_TEMP,PROFILES_FILE)) {
+        LittleFS.remove(PROFILES_TEMP); return false;
+    }
+    Serial.printf("[WIFI] Saved profiles: %u\n",(unsigned)profileCount);
+    return true;
+}
+static bool configIdle() {
+    return wifiState==WifiState::AP_READY || wifiState==WifiState::FAILED;
+}
+static bool scanBusy() { return scanRequested || scanRunning; }
+static void cancelScan() {
+    if(scanRunning) esp_wifi_scan_stop();
+    if(scanRunning || scanRequested) WiFi.scanDelete();
+    scanRequested=false; scanRunning=false; scanDone=false; scanCount=0; scanError="";
+}
+static void handleScanStart() {
+    if(!configIdle()) { server.send(409,"text/plain","Return to AP with BOOT first"); return; }
+    if(!scanBusy()) { scanRequested=true; scanDone=false; scanCount=0; scanError=""; }
+    server.send(202,"text/plain","Scan requested");
+}
+static void handleScanStatus() {
+    DynamicJsonDocument doc(6144);
+    doc["busy"]=scanBusy(); doc["done"]=scanDone; doc["error"]=scanError;
+    JsonArray arr=doc.createNestedArray("networks");
+    for(uint8_t i=0;i<scanCount;++i) {
+        JsonObject v=arr.createNestedObject(); v["ssid"]=scanEntries[i].name;
+        v["rssi"]=scanEntries[i].rssi; v["secured"]=scanEntries[i].secured;
+        v["saved"]=profileIndex(scanEntries[i].name)>=0;
+    }
+    String json; serializeJson(doc,json);
+    server.sendHeader("Cache-Control","no-store"); server.send(200,"application/json",json);
+}
+static void finishScan(int16_t count) {
+    scanCount=0;
+    if(count>=0) {
+        for(int16_t i=0;i<count && i<255;++i) {
+            String n=WiFi.SSID(i); if(n.isEmpty() || n==ssid) continue;
+            int32_t r=WiFi.RSSI(i); bool sec=WiFi.encryptionType(i)!=WIFI_AUTH_OPEN;
+            int found=-1;
+            for(uint8_t j=0;j<scanCount;++j) if(scanEntries[j].name==n) {found=j;break;}
+            if(found>=0) { if(r>scanEntries[found].rssi) scanEntries[found]={n,r,sec}; continue; }
+            if(scanCount<MAX_SCAN) scanEntries[scanCount++]={n,r,sec};
+            else { uint8_t weakest=0; for(uint8_t j=1;j<scanCount;++j) if(scanEntries[j].rssi<scanEntries[weakest].rssi) weakest=j;
+                   if(r>scanEntries[weakest].rssi) scanEntries[weakest]={n,r,sec}; }
+        }
+        for(uint8_t i=0;i<scanCount;++i) for(uint8_t j=i+1;j<scanCount;++j)
+            if(scanEntries[j].rssi>scanEntries[i].rssi) { ScanEntry tmp=scanEntries[i]; scanEntries[i]=scanEntries[j]; scanEntries[j]=tmp; }
+        Serial.printf("[WIFI] Scan complete: %u networks\n",(unsigned)scanCount);
+    } else { scanError="Scan failed; retry"; Serial.println("[WIFI] Scan failed"); }
+    WiFi.scanDelete(); scanRunning=false; scanDone=true;
+    // Restore AP-only after scanning; AP stays available in setup mode.
+    if(!WiFi.mode(WIFI_AP)) scanError="Cannot restore AP mode";
+}
+static void processScan() {
+    if(!configIdle()) return;
+    if(scanRequested) {
+        scanRequested=false;
+        WiFi.setAutoReconnect(false);
+        if(!WiFi.mode(WIFI_AP_STA)) { finishScan(-2); return; }
+        WiFi.scanDelete(); scanStarted=millis();
+        int16_t r=WiFi.scanNetworks(true,false,false,120);
+        if(r==WIFI_SCAN_RUNNING) { scanRunning=true; Serial.println("[WIFI] Async scan started"); }
+        else finishScan(r);
+    } else if(scanRunning) {
+        int16_t r=WiFi.scanComplete();
+        if(r!=WIFI_SCAN_RUNNING) finishScan(r);
+        else if(millis()-scanStarted>=15000) { esp_wifi_scan_stop(); finishScan(-2); }
+    }
+}
 
 String mainPage()
 {
-  //ex1: Get the average temperature and humidity
-float temperature, humidity;
-
-bool hasAverage = getAverage(&temperature, &humidity);
-
-String tempDisplay = hasAverage ? String(temperature, 2) : "--";
-String humDisplay = hasAverage ? String(humidity, 2) : "--";
-
-String led1 = led1_state ? "ON" : "OFF";
-String led2 = led2_state ? "ON" : "OFF";
-
-  return R"rawliteral(
-  <!DOCTYPE html>
-  <html lang="vi">
-  <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ESP32 Dashboard</title>
-    <style>
-      body {
-        font-family: "Segoe UI", Arial, sans-serif;
-        background: #f2f3f5;
-        color: #333;
-        text-align: center;
-        margin: 0;
-        height: 100vh;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
+    return R"IOTDASH(
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ESP32 IoT Dashboard</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5fa;color:#142238;font:15px/1.5 system-ui,Arial,sans-serif}main{max-width:980px;margin:auto;padding:20px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}h1{font-size:clamp(21px,4vw,30px);margin:0}h2{font-size:17px;margin:0 0 14px}small,.muted{color:#64748b}section,details{background:white;border:1px solid #e2e8f0;border-radius:18px;padding:18px;margin-bottom:15px;box-shadow:0 3px 12px #14223808}summary{cursor:pointer;font-weight:700}summary+div{padding-top:16px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.metric{background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:14px}.value{font-size:clamp(24px,5vw,34px);font-weight:750;overflow-wrap:anywhere}.badge{border-radius:20px;padding:6px 10px;background:#e2e8f0;font-size:12px;font-weight:700}.good{color:#15803d}.warn{color:#b45309}.danger{color:#dc2626}.cold{color:#2563eb}.hot{color:#ea580c}.neutral{color:#15803d}.bar{height:9px;border-radius:20px;background:#e5e7eb;overflow:hidden;margin:5px 0 12px}.bar i{display:block;height:100%;width:0;transition:width .3s}.line{display:flex;justify-content:space-between;gap:10px}.stat{border-top:1px solid #e2e8f0;padding-top:12px;margin-top:10px}.stat strong{display:block}button,input{font:inherit}button{cursor:pointer;border:0;border-radius:10px;background:#2563eb;color:white;font-weight:650;padding:12px 16px}button:disabled{opacity:.5;cursor:not-allowed}button.secondary{background:#e8eef9;color:#1e40af}button.on{background:#15803d}button.reset{background:#fff;color:#b91c1c;border:1px solid #fecaca}label{display:block;color:#475569;font-weight:600;margin-bottom:4px}input{width:100%;border:1px solid #cbd5e1;border-radius:9px;padding:11px;background:#fff;color:#142238}form .grid{margin-bottom:12px}.actions{display:flex;flex-wrap:wrap;gap:9px}.msg{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:10px}.heading{display:flex;justify-content:space-between;align-items:center;gap:10px}.link{color:#2563eb;overflow-wrap:anywhere}a{color:#2563eb}@media(max-width:550px){main{padding:12px}section,details{padding:14px}.configgrid{grid-template-columns:1fr}.actions button{width:100%}}
+.wifi-list{display:grid;gap:6px;margin:10px 0;max-height:320px;overflow:auto}.wifi-row{display:flex;align-items:center;gap:10px;text-align:left;background:#f8fafc;color:#142238;border:1px solid #e2e8f0;width:100%;padding:10px 12px}.wifi-row:hover{background:#e8eef9}.wifi-row span:first-child{flex:1;overflow-wrap:anywhere;min-width:0}.wifi-row small{display:block;font-weight:400}.wifi-rssi{white-space:nowrap;font-size:12px;color:#475569}.cloud-config{margin:12px 0;padding:12px;box-shadow:none}.cloud-config summary{font-size:14px}
+</style></head><body><main>
+<header><div><small>YOLO UNO · ESP32-S3</small><h1>ESP32 IoT Dashboard</h1></div><span class="badge" id="localState">Đang kết nối</span></header>
+<section><h2>Giám sát môi trường <small>· AVG 10</small></h2><div class="grid"><div class="metric"><small>Nhiệt độ</small><div class="value" id="temp">--</div><div id="temp_level" class="muted">Chưa có dữ liệu</div></div><div class="metric"><small>Độ ẩm</small><div class="value" id="hum">--</div><div id="hum_level" class="muted">Chưa có dữ liệu</div></div></div></section>
+<section><div class="heading"><h2>TinyML · Thermal Comfort</h2><span id="aiState" class="badge">Đang chờ</span></div><div class="grid"><div class="metric"><small>Dự đoán</small><div class="value" id="pred">--</div></div><div class="metric"><small>Confidence</small><div class="value" id="conf">--</div></div></div><div style="margin-top:16px"><div class="line"><span>Cold</span><strong id="cold">--</strong></div><div class="bar"><i id="bcold" style="background:#3b82f6"></i></div><div class="line"><span>Neutral</span><strong id="neutral">--</strong></div><div class="bar"><i id="bneutral" style="background:#22c55e"></i></div><div class="line"><span>Hot</span><strong id="hot">--</strong></div><div class="bar"><i id="bhot" style="background:#f97316"></i></div></div><div class="grid stat"><div><small>AI input (RAW)</small><strong id="raw">--</strong></div><div><small>Inference time</small><strong id="latency">--</strong></div><div><small>Inference count</small><strong id="count">--</strong></div><div><small>Minimum free stack</small><strong id="stack">--</strong></div></div><p class="muted" style="margin-bottom:0">AI suy luận trên ESP32, không cần Internet. Dùng RAW thay vì AVG 10.</p></section>
+<section><h2>Điều khiển thiết bị</h2><div class="grid"><button id="led1" class="secondary" disabled>LED 1: --</button><button id="led2" class="secondary" disabled>LED 2: --</button></div><div id="ledMsg" class="muted"></div></section>
+<details id="settings" open><summary>Cấu hình Wi-Fi &amp; CoreIOT</summary><div>
+<p id="wifiState" class="muted">Đang kiểm tra Wi-Fi...</p><p id="savedState" class="muted">Đang kiểm tra cấu hình...</p>
+<div class="heading"><h2>Wi-Fi xung quanh</h2><button id="scanBtn" class="secondary" type="button" disabled>Quét lại</button></div>
+<p id="scanMsg" class="muted">Nhấn BOOT để cấu hình khi đang STA.</p><div id="networks" class="wifi-list"></div>
+<div class="actions" style="margin-bottom:14px"><button id="useSaved" type="button" disabled>Kết nối mạng dùng lần cuối</button></div>
+<form id="wifiForm"><div class="grid configgrid"><div><label for="ssid">Wi-Fi đã chọn / SSID nhập tay</label><input id="ssid" required maxlength="32" autocomplete="off"></div><div><label for="pass">Mật khẩu Wi-Fi mới</label><input id="pass" type="password" maxlength="64" autocomplete="new-password" placeholder="Để trống nếu mạng mở"></div></div>
+<details class="cloud-config" id="cloudConfig"><summary>Cấu hình CoreIOT <span id="cloudState" class="muted"></span></summary><div><div class="grid configgrid"><div><label for="mqttServer">MQTT Server</label><input id="mqttServer" value="app.coreiot.io" required maxlength="253"></div><div><label for="mqttPort">MQTT Port</label><input id="mqttPort" type="number" value="1883" min="1" max="65535" required></div></div><label for="mqttToken">CoreIOT Access Token</label><input id="mqttToken" type="password" maxlength="256" autocomplete="off" placeholder="Để trống để dùng Token đã lưu"></div></details>
+<div class="actions"><button id="save" type="submit" disabled>Lưu mật khẩu &amp; kết nối</button><button id="resetConfig" class="reset" type="button" disabled>Xóa toàn bộ cấu hình</button></div></form>
+<div id="msg" class="msg" role="status"></div><p id="staLink" hidden>IP Dashboard mới: <a id="ipLink" href="#"></a></p><small>Bấm mạng đã nhớ để kết nối ngay. Nếu đổi mật khẩu, nhập lại SSID và mật khẩu trong form. Chỉ lưu sau khi Wi-Fi nhận IP. Nhấn BOOT để đổi mạng; AP tắt khi STA thành công.</small></div></details>
+<footer class="muted">Cảm biến / LED: 3 giây · TinyML: suy luận 5 giây · MQTT: giữ nguyên 10 giây</footer></main>
+<script>
+const $=id=>document.getElementById(id);
+const put=(id,v)=>{$(id).textContent=v;};
+async function request(url,options={}){const r=await fetch(url,{cache:'no-store',...options,signal:AbortSignal.timeout(4500)});if(!r.ok)throw Error(await r.text()||r.status);return r;}
+const fixed=(v,n=2)=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(n):'--';
+const levels={normal:['Bình thường','good'],ok:['Bình thường','good'],caution:['Chú ý','warn'],warning:['Cảnh báo','warn'],dry:['Chú ý - Khô','warn'],humid:['Cảnh báo - Ẩm','warn'],danger:['Nguy hiểm','danger'],unknown:['Chưa có dữ liệu','muted']};
+function level(id,key){const [t,c]=levels[key]||levels.unknown;put(id,t);$(id).className=c;}
+function leds(d){for(let i=1;i<=2;i++){const s=d['led'+i];put('led'+i,'LED '+i+': '+s);$('led'+i).className=s==='ON'?'on':'secondary';$('led'+i).disabled=false;}}
+let ledBusy=false;
+async function toggle(i){if(ledBusy)return;ledBusy=true;$('led1').disabled=$('led2').disabled=true;try{leds(await (await request('/toggle?led='+i)).json());put('ledMsg','');}catch(e){put('ledMsg','Không gửi được lệnh');}finally{ledBusy=false;$('led1').disabled=$('led2').disabled=false;}}
+$('led1').onclick=()=>toggle(1);$('led2').onclick=()=>toggle(2);
+async function pollData(){try{const d=await (await request('/sensors')).json();put('temp',fixed(d.temp)+(typeof d.temp==='number'?' °C':''));put('hum',fixed(d.hum)+(typeof d.hum==='number'?' %':''));level('temp_level',d.temp_level);level('hum_level',d.hum_level);if(!ledBusy)leds(d);put('localState','Đã kết nối ESP32');$('localState').className='badge good';}catch(e){put('localState','Mất kết nối · dữ liệu cũ');$('localState').className='badge danger';$('led1').disabled=$('led2').disabled=true;}
+try{const a=await (await request('/ai')).json();if(!a.valid){put('aiState','Đang chờ dữ liệu');}else{put('aiState',a.age_ms>12000?'Dữ liệu cũ':'Đang hoạt động');put('pred',a.label);$('pred').className='value '+a.label.toLowerCase();put('conf',fixed(a.confidence)+'%');for(const key of ['cold','neutral','hot']){put(key,fixed(a[key])+'%');$('b'+key).style.width=Math.max(0,Math.min(100,a[key]))+'%';}put('raw',fixed(a.temperature)+'°C · '+fixed(a.humidity)+'%');put('latency',fixed(a.inference_us/1000,3)+' ms');put('count','#'+a.count);put('stack',a.stack_free+' B');}}catch(e){put('aiState','Mất kết nối · dữ liệu cũ');}finally{setTimeout(pollData,3000);}}
+const form=$('wifiForm');
+let formBusy=false,ackSent=false,gotIP=false,resetBusy=false,readyBefore=false;
+let lastIP='';
+let scanOnce=false,scanUiBusy=false,apReady=false,cloudKnown=false;
+let knownNetworks=[];
+function refreshNetworkButtons(){for(const b of $('networks').querySelectorAll('button'))b.disabled=!apReady||scanUiBusy||formBusy||resetBusy; $('scanBtn').disabled=!apReady||scanUiBusy||formBusy||resetBusy;}
+function renderNetworks(){const list=$('networks');list.replaceChildren();for(const n of knownNetworks){const b=document.createElement('button');b.type='button';b.className='wifi-row';const name=document.createElement('span');name.textContent=n.ssid;const sub=document.createElement('small');sub.textContent=n.saved?'Đã lưu · Bấm để kết nối':n.secured?'Chưa lưu · Cần mật khẩu':'Mạng mở';name.append(sub);const r=document.createElement('span');r.className='wifi-rssi';r.textContent=n.rssi+' dBm';b.append(name,r);b.onclick=()=>{ $('ssid').value=n.ssid;$('pass').value='';if(!cloudKnown){$('cloudConfig').open=true;put('msg','Nhập CoreIOT Token lần đầu.');}if(n.saved&&cloudKnown){connectRequest('/connect',payload(true));}else{put('msg',n.saved?'Nhập Token lần đầu, rồi bấm kết nối.':n.secured?'Nhập mật khẩu Wi-Fi rồi bấm kết nối.':'Mạng mở: bấm kết nối, không cần mật khẩu.');if(n.saved){$('cloudConfig').open=true;}else if(n.secured)$('pass').focus();}};list.append(b);}refreshNetworkButtons();}
+function payload(useKnown=false){return new URLSearchParams({ssid:$('ssid').value,pass:$('pass').value,mqttServer:$('mqttServer').value,mqttPort:$('mqttPort').value,mqttToken:$('mqttToken').value,useKnown:useKnown?'1':'0'});}
+async function scanNetworks(){if(scanUiBusy||!apReady||formBusy||resetBusy)return;scanUiBusy=true;refreshNetworkButtons();setForm(false);$('useSaved').disabled=true;put('scanMsg','Đang quét Wi-Fi 2.4 GHz...');try{await request('/wifi-scan',{method:'POST'});for(let i=0;i<35;i++){await new Promise(r=>setTimeout(r,700));if(formBusy||resetBusy)break;try{const d=await(await request('/wifi-scan')).json();if(d.done&&!d.busy){knownNetworks=d.networks||[];renderNetworks();put('scanMsg',d.error|| (knownNetworks.length?knownNetworks.length+' mạng tìm thấy':'Không tìm thấy mạng. Quét lại hoặc nhập SSID tay.'));return;}}catch(e){/* AP radio can be briefly busy during scan */}}put('scanMsg','Chưa nhận được kết quả. Kết nối lại AP và bấm Quét lại.');}catch(e){put('scanMsg','Không bắt đầu được quét: '+e.message);}finally{scanUiBusy=false;refreshNetworkButtons();}}
+$('scanBtn').onclick=scanNetworks;
+try { lastIP=localStorage.getItem('esp32.lastStaIp')||''; } catch(e) {}
+function showIP(ip){
+  if(!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip))return;
+  lastIP=ip;
+  try {localStorage.setItem('esp32.lastStaIp',ip);}catch(e){}
+  const url='http://'+ip+'/';
+  $('ipLink').href=url;put('ipLink',url);$('staLink').hidden=false;
+}
+function forgetIP(){lastIP='';gotIP=false;try{localStorage.removeItem('esp32.lastStaIp');}catch(e){}$('staLink').hidden=true;}
+function setForm(enabled){for(const el of form.elements)el.disabled=!enabled;}
+function disableConfig(){setForm(false);$('useSaved').disabled=true;$('scanBtn').disabled=true;for(const b of $('networks').querySelectorAll('button'))b.disabled=true;}
+function switchMessage(){return 'Đã nhận IP STA. ESP32 sẽ tắt AP theo Lab 4. Kết nối máy tính vào Wi-Fi router, rồi mở IP mới bên dưới. Không cần nhập lại cấu hình.';}
+async function pollWifi(){
+  try{
+    const d=await (await request('/wifi-status')).json();
+    const ready=d.state==='ready'||d.state==='failed';
+    const connected=['connected','switching','sta'].includes(d.state);
+    const busy=formBusy||resetBusy||scanUiBusy||d.scanBusy;
+    apReady=ready;cloudKnown=!!d.cloudKnown;
+    $('mqttToken').required=!cloudKnown;put('cloudState',cloudKnown?'· Đã có Token':'· Cần nhập Token');
+    if(!busy){setForm(ready);$('useSaved').disabled=!(ready&&d.saved);refreshNetworkButtons();}else disableConfig();
+    put('savedState',(d.saved?'LittleFS: Đã lưu cấu hình · '+d.profileCount+' mạng đã nhớ':'LittleFS: Chưa xác nhận cấu hình lưu Flash')+(d.historySaved?'':' · Lịch sử Wi-Fi chưa lưu được')); 
+    if(ready){
+      put('wifiState','AP · Sẵn sàng cấu hình');
+      if(!readyBefore&&!busy){$('ssid').value=d.ssid||'';$('mqttServer').value=d.mqttServer||'app.coreiot.io';$('mqttPort').value=d.mqttPort||1883;$('cloudConfig').open=!cloudKnown;}
+      if(!scanOnce&&!busy){scanOnce=true;scanNetworks();}
+      gotIP=false;ackSent=false;$('staLink').hidden=true;
+      if(d.state==='failed'&&!busy)put('msg','Kết nối thất bại: '+d.error+' — Có thể thử lại bằng cấu hình đã lưu nếu có.');
+      else if(!readyBefore&&!busy)put('msg',d.saved?'Bấm một mạng đã nhớ hoặc kết nối mạng dùng lần cuối.':'Nhập cấu hình lần đầu.');
+    }else if(connected){
+      scanOnce=false;knownNetworks=[];$('networks').replaceChildren();put('scanMsg','Nhấn BOOT để chọn mạng khác.');
+      gotIP=true;showIP(d.ip);
+      put('wifiState','STA · Wi-Fi '+d.ssid+' · IP '+d.ip);
+      if(d.state==='sta'&&location.hostname===d.ip){
+        put('msg',d.saved?'Đang truy cập qua STA. Cấu hình đã lưu; không cần nhập lại.':'Đang truy cập qua STA. Lưu Flash chưa thành công.');
+      }else{
+        put('msg',(d.saved?'Đã lưu cấu hình. ':'Chưa lưu được vào Flash. ')+switchMessage());
       }
-
-      .logo {
-        width: 220px;
-        height: 90px;
-        border-radius: 20px;
-        box-shadow: 0 4px 10px rgba(0,0,0,0.2);
-        margin-bottom: 25px;
-        background: #f2f3f5;
-        object-fit: contain;
-        padding: 10px 15px;
+      if(d.state==='connected'&&!ackSent&&!resetBusy&&gotIP&&d.ip===lastIP){
+        ackSent=true;
+        setTimeout(async()=>{try{await request('/confirm-sta',{method:'POST'});}catch(e){ackSent=false;}},5000);
       }
-
-      .container {
-        background: linear-gradient(135deg, #1e90ff, #00bfff);
-        padding: 35px 45px;
-        border-radius: 20px;
-        box-shadow: 0 4px 25px rgba(0,0,0,0.15);
-        width: 90%;
-        max-width: 400px;
-        color: #fff;
-        backdrop-filter: blur(6px);
-      }
-
-      h1 {
-        font-size: 1.8em;
-        margin-bottom: 20px;
-      }
-
-      .sensor {
-        font-size: 1.1em;
-        margin: 10px 0;
-      }
-
-      .sensor span {
-        font-weight: bold;
-        color: #00ffcc;
-      }
-
-      button {
-        margin: 10px;
-        background: #00ffcc;
-        color: #000;
-        font-weight: bold;
-        border: none;
-        border-radius: 20px;
-        padding: 10px 20px;
-        cursor: pointer;
-        transition: all 0.3s;
-        font-size: 1em;
-      }
-
-      button:hover {
-        background: #00e0b0;
-        transform: scale(1.05);
-      }
-
-      #settings {
-        background: #f2f3f5;
-        color: #007bff;
-        font-weight: bold;
-      }
-
-      #settings:hover {
-        background: #e6f3ff;
-      }
-    </style>
-  </head>
-
-  <body>
-    <img src="data:image/png;base64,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" alt="Project Icon" class="logo">
-    <div class="container">
-      <h1>📊 ESP32 Dashboard</h1>
-      <div class="sensor">
-        🌡️ Nhiệt độ (TB của 10): <span id="temp">)rawliteral" +
-         tempDisplay + R"rawliteral(</span> &deg;C
-         <span id="temp_level"></span>
-      </div>
-      <div class="sensor">
-        💧 Độ ẩm (TB của 10): <span id="hum">)rawliteral" +
-         humDisplay + R"rawliteral(</span> %
-          <span id="hum_level"></span>
-      </div>
-
-      <div>
-        <button onclick='toggleLED(1)'>💡 LED1: <span id="l1">)rawliteral" +
-         led1 + R"rawliteral(</span></button>
-        <button onclick='toggleLED(2)'>💡 LED2: <span id="l2">)rawliteral" +
-         led2 + R"rawliteral(</span></button>
-      </div>
-
-      <button id="settings" onclick="window.location='/settings'">⚙️ Cài đặt</button>
-    </div>
-
-    <script>
-      function toggleLED(id) {
-        fetch('/toggle?led='+id)
-          .then(response=>response.json())
-          .then(json=>{
-            document.getElementById('l1').innerText=json.led1;
-            document.getElementById('l2').innerText=json.led2;
-          });
-      }
-
-    // LAB4 - Bai tap 2
-    const T_LIMIT = {
-        caution: 30,
-        warning: 35,
-        danger: 40
-    };
-
-    function updateTemperature(value) {
-        const tempElement = document.getElementById('temp');
-        const levelElement = document.getElementById('temp_level');
-
-        // Xu ly khi chua co du lieu cam bien
-        if (value === "--" || value === null ||
-            !Number.isFinite(Number(value))) {
-
-            tempElement.innerText = "--";
-            tempElement.style.color = "#00FFCC";
-            levelElement.innerText = "Chưa có dữ liệu";
-            levelElement.style.color = "#00FFCC";
-            return;
-        }
-
-        const t = Number(value);
-
-        let color;
-        let level;
-        let icon = "";
-
-        if (t < T_LIMIT.caution) {
-            color = "#00FFCC";
-            level = "Bình thường";
-        }
-        else if (t < T_LIMIT.warning) {
-            color = "#FFE066";
-            level = "Chú ý";
-        }
-        else if (t < T_LIMIT.danger) {
-            color = "#FF9F43";
-            level = "Cảnh báo";
-            icon = "⚠ ";
-        }
-        else {
-            color = "#FF4D4D";
-            level = "Nguy hiểm";
-            icon = "⚠ ";
-        }
-
-        tempElement.innerText = icon + t.toFixed(2);
-        tempElement.style.color = color;
-
-        levelElement.innerText = "(" + level + ")";
-        levelElement.style.color = color;
+    }else{
+      put('wifiState','Đang kết nối Wi-Fi...');
+      put('msg',d.state==='reconnecting'?'STA đang thử khôi phục kết nối.':'Đang kết nối. AP vẫn được giữ trong giai đoạn này.');
     }
-
-    // Cap nhat ngay khi mo trang
-    updateTemperature(
-        document.getElementById('temp').innerText
-    );
-
-    // LAB4 - Exercise 3
-function updateHumidity(value, level) {
-
-    const humElement = document.getElementById('hum');
-    const levelElement = document.getElementById('hum_level');
-
-    const HUM_DISPLAY = {
-        ok: {
-            color: "#00FFCC",
-            text: "Bình thường",
-            icon: ""
-        },
-
-        dry: {
-            color: "#FFE066",
-            text: "Chú ý - Khô",
-            icon: ""
-        },
-
-        humid: {
-            color: "#FF9F43",
-            text: "Cảnh báo - Ẩm",
-            icon: "⚠ "
-        },
-
-        danger: {
-            color: "#FF4D4D",
-            text: "Nguy hiểm",
-            icon: "⚠ "
-        },
-
-        unknown: {
-            color: "#00FFCC",
-            text: "Chưa có dữ liệu",
-            icon: ""
-        }
-    };
-
-    const display = HUM_DISPLAY[level] ||
-                    HUM_DISPLAY.unknown;
-
-    const h = Number(value);
-
-    humElement.innerText =
-        display.icon +
-        (Number.isFinite(h) && value !== null
-            ? h.toFixed(2)
-            : "--");
-
-    humElement.style.color = display.color;
-
-    levelElement.innerText = "(" + display.text + ")";
-    levelElement.style.color = display.color;
+    readyBefore=ready;
+  }catch(e){
+    apReady=false;disableConfig();if(!scanUiBusy)readyBefore=false;
+    put('wifiState','Mất kết nối với WebServer');
+    put('savedState','Không xác minh được trạng thái lưu khi mất kết nối.');
+    if(gotIP&&lastIP){showIP(lastIP);put('msg',switchMessage());}
+    else if(lastIP){showIP(lastIP);put('msg','IP STA lần trước (có thể đã đổi). Kết nối Wi-Fi router và thử IP này, hoặc xem STA IP mới trên Serial.');}
+    else if(!formBusy&&!resetBusy)put('msg','Kiểm tra Wi-Fi đang dùng. Nếu ESP32 đã chuyển STA, xem IP mới trên Serial Monitor.');
+  }finally{setTimeout(pollWifi,1200);}
 }
-
-    // Cap nhat moi 3 giay
-    setInterval(()=>{
-        fetch('/sensors')
-            .then(res=>res.json())
-            .then(d=>{
-                updateTemperature(d.temp);
-
-                updateHumidity(d.hum, d.hum_level);
-            });
-    },3000);
-    </script>
-  </body>
-  </html>
-  )rawliteral";
+async function connectRequest(url,body){
+  if(formBusy||resetBusy)return;
+  formBusy=true;ackSent=false;gotIP=false;readyBefore=false;
+  disableConfig();put('msg','Đang gửi yêu cầu...');
+  try{await request(url,{method:'POST',...(body?{body}:{})});$('pass').value='';$('mqttToken').value='';}
+  catch(e){put('msg','Yêu cầu chưa xác nhận: '+e.message);}
+  finally{formBusy=false;}
 }
-
-String settingsPage()
-{
-  return R"rawliteral(
-  <!DOCTYPE html>
-  <html lang="vi">
-  <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Wi-Fi Settings</title>
-    <style>
-      body {
-        font-family: "Segoe UI", Arial, sans-serif;
-        background: #f2f3f5;
-        color: #333;
-        text-align: center;
-        margin: 0;
-        height: 100vh;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-      }
-
-      .logo {
-        width: 220px;
-        height: 90px;
-        border-radius: 20px;
-        box-shadow: 0 4px 10px rgba(0,0,0,0.2);
-        margin-bottom: 25px;
-        background: #f2f3f5;
-        object-fit: contain;
-        padding: 10px 15px;
-      }
-
-      .container {
-        background: linear-gradient(135deg, #1e90ff, #00bfff);
-        padding: 35px 45px;
-        border-radius: 20px;
-        box-shadow: 0 4px 25px rgba(0,0,0,0.15);
-        width: 90%;
-        max-width: 400px;
-        color: #f2f3f5;
-        backdrop-filter: blur(6px);
-      }
-
-      h1 {
-        font-size: 1.8em;
-        margin-bottom: 20px;
-      }
-
-      input[type=text], input[type=password] {
-        width: 100%;
-        padding: 10px;
-        border: none;
-        border-radius: 10px;
-        font-size: 1em;
-        box-sizing: border-box;
-        margin-bottom: 15px;
-        outline: none;
-      }
-
-      button {
-        margin-top: 10px;
-        background: #00ffcc;
-        color: #000;
-        font-weight: bold;
-        border: none;
-        border-radius: 25px;
-        padding: 10px 20px;
-        cursor: pointer;
-        transition: all 0.3s;
-        font-size: 1em;
-      }
-
-      button:hover {
-        background: #00e0b0;
-        transform: scale(1.05);
-      }
-
-      #back {
-        background: #f2f3f5;
-        color: #007bff;
-        margin-left: 5px;
-      }
-
-      #back:hover {
-        background: #e6f3ff;
-      }
-
-      #msg {
-        margin-top: 10px;
-        font-weight: 500;
-      }
-    </style>
-  </head>
-
-  <body>
-    <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABa4AAAFBCAYAAACfPjhPAAAACXBIWXMAAAsSAAALEgHS3X78AAAgAElEQVR4nO3dC7hcZ3kf+k/3i2XtbTOJnUAsAYbjDBeLOxRjCQgh4FALAmncXCQ3hpDWwYKGpzmUdDRpCieHBGTwAQLksWTSQopL5HLiQAggG04gLThSSqYulyC5XGwY4y3J1l17n+cbr2225S1pX2Zmfd9av9/zzCNZsvZes2bN7Hf917veb8HExEQAAAAAAIBULPRKAAAAAACQEsE1AAAAAABJEVwDAAAAAJAUwTUAAAAAAEkRXAMAAAAAkJTFXg4Godnqbg4hbAghrD3ly+8KIWzvtBt77fhHara6cX9tLB5TjYUQdsZHp90YS2iTAQAAAKDvFkxMTNir9E2z1Y1h9fYQwpqzfM0dIYQtQtgfaba6W0MIrbP8b/tDCFs77ca2YW4bAAAAAAyT4Jq+Kbqsb5zF19sXO4s77cbuOr8KzVZ3tOhEv3QW/2xHp93YPMDNAgAAAIDSmHFNXzRb3Y2zDK1D0ZW9vQhu62z7LEPraFOz1dV1DQAAAEAlCa6ZtyJ43j7HrxMD2y11fRWKwP/KOf7z65qt7ro+bxIAAAAAlE5wTT/EkRUj8/g6W2rcdb11nv++tqE/AAAAANUluKYfNs7za8TQe0PdXolmq7t2DiNCTjXffQ8AAAAAyRFc0w/r+/A16jjyYm0fvsaIcSEAAAAAVI3gGvJX98UtAQAAAKgYwTUAAAAAAEkRXAMAAAAAkBTBNQAAAAAASRFcAwAAAACQFME1AAAAAABJEVwDAAAAAJAUwTUAAAAAAEkRXAMAAAAAkBTBNQAAAAAASRFcAwAAAACQFME1AAAAAABJEVwDAAAAAJAUwTUAAAAAAEkRXAMAAAAAkBTBNQAAAAAASRFcAwAAAACQFME1AAAAAABJEVwDAAAAAJAUwTUAAAAAAEkRXAMAAAAAkBTBNQAAAAAASRFcAwAAAACQFME1AAAAAABJEVwDAAAAAJAUwTUAAAAAAEkRXAMAAAAAkBTBNQAAAAAASRFcAwAAAACQFME1AAAAAABJWTAxMeEVSVSz1V0XQlgbQpj8dW2im7q+D19jXwhhbx++Tk5GQwiX9mF794QQxhJ63nuLx+746LQbdXtdAQAAAJgnwXVCmq1uDKY3hhA2FI+Ruu8TKmF/CGFXCGFn/FWQDQAAAMDZCK5L1mx1R4uwekufum8hdbfEELvTbmz3SgEAAAAwHcF1SYrAekvx0FlNHcVO7G3x0Wk3Uhp1AgAAAEDJBNdDJrCGR4gB9tZOu7HNrgEAAAAgCK6Hq9nqbiw6TNfU6XnDDMUFOjd32o1ddhgAAABAvQmuh6Doso7zfK+s/JOF+bu+025ssR8BAAAA6ktwPWDNVnddXIhOlzXMyp64aGmn3dhrtwEAAADUz0Kv+eA0W93NIYRdQmuYtUtDCLuLCz8AAAAA1IzgekCK0PpGCzDCnMX3zq7ivQQAAABAjRgVMgBTQmugP67utBvb7UsAAACAehBc95nQGgbmhZ12Y5fdCwAAAFB9gus+ara6G0IIn6vME4K07A8hbOi0G7u9LgAAAADVJrjuk2aruzYuJmemNQzUvhDCuk67MWY3AwAAAFSXxRn7Z6fQGgZuTQjBrGsAAACAihNc90Gz1d0aQrg0+ycCebiy2epu8VoBAAAAVJdRIfPUbHXXhRD+LusnAfnZX4wM2eu1AwAAAKgeHdfzty33JwAZimN5tnrhAAAAAKpJx/U8NFvdjSGEP8/2CUD+XthpN3Z5HQEAAACqRcf1/Oi2hnLpugYAAACoIMH1HDVb3c0hhDVZbjxUx/pizjwAAAAAFSK4nrvNuW44VMwWLygAAABAtZhxPQfNVndtCOFb2W04VNd5nXZjzOsLAAAAUA06rudGhyekZaPXAwAAAKA6BNdzIySDtHhPAgAAAFSIUSGzZEwIJMu4EAAAAICK0HE9ezo7IU0bvC4AAAAA1SC4nr11uW0w1IT3JgAAAEBFCK5nTzgGadJxDQAAAFARguvZuzS3DYaacFEJAAAAoCIE17PQbHUFY5CuEa8NAAAAQDUIrmdnNKeNhbpxcQkAAACgGgTXsyO4hrR5jwIAAABUgOB6dnRzAgAAAAAMmOAaAAAAAICkLPZyAMAjNVvdtSGEtcVfrJtmFM2Gs+y23SGEsRn+3e5Ou3G6/5dMNFvdqcfE1OMnzODPp9o1gz/f22k39jo2AICyqYGAQVkwMTFh585Qs9XdGkJoZbGxUE8v7LQbpyt24BGare5oEUqvKwrpyV/XlLi39hSh9lgRcIfJYt3xXZ4pFzImL2JM/XWk5M27rfh195TjJp7U7T7LvwMAOCM1EFAmwfUsCK4heYJrzqjZ6q4rOqUnfy0zoJ6r/ZNFefHYpWO7v4rjZOpjfcZPZ19xvOx2rDycum7O9k+5qDY2TVigC26ITrkAOzrlbqB+XoS9bQb/TzjLnUZTL8Y+4t/5XKqmHD5nO+3GggQ2IxlqoHypa5iiUrmIUSEAVFqz1d0YQtiYcVB9qpHiJGLyRKJXoDZb3f1TC/OiOBcgzUBxe+vkI+cTtOmsKR5XTjlW9hXHSe/hOGGWRk55n1w59Z9P81m0SyjZP0VQvXHKRdhLh/BtZ/q5OOfPz2are+of7Ssuzk61d5o/O/XEXAgOs6AGUgNB6gTXAFTOlLB6YwK3MA7LqYH2ZIA0NTxyR8LDg5/J8Kcux8ikeBK3qXjE/bGnOE62u7WWPpjus8gxNg/FZ9bm4jGMoDoFa6a52DxdqPaI7sJTQvCp3eKndn1P7RB3twC1oAZSA0FuBNcAVEIxf2/yxL4KndX9MFJ0mfQ6TYqT+dumdJnUJsg+5UTtyhn8kzq5tHhcV3Qi7XQCR585xuag6ITcPBmwMCenht2n/fyfEnjHY3Sj45OqUAOdkZ9PkDjBNQBZKwLrrU7sZ2yyE7I1pSM7Fuk7q3h7dTGrcUvNuu/nI170ua44gYtdSNuqemxQmqnH2G1FQLDdy/EjzVZ3c/G5VZfu6tSsKeaFQ9bUQLOmBoIECa4ByJLAui+mdmTfWBTp24siPetbpotOxa0VnNc4TDE0uzGeuDVb3Xjyts3JG33Wu5BWLCi1te4BdvG5tU1gDcyHGqgv1ECQCME1AFkpbnfcWnRE0F+xSH9XfEx2QubWaeJkbSBGijmyW5y8MSBriotntQywiwux29zCD8yHGmgg1EBQsoVeAAByURTku4XWQ7G+6DTZmcPGxuCn2erGsSefc8I2MJMnb3uLUQbQb5MB9q4izK28Zqu7pfi5JrQG5kQNNBRqICiJ4BqALBRdDp+z8CKnmhL8OFkbjpG6hYsMXXwvf6vowK6kePdQETS9y+xZYK7UQEOnBoIhMyoEgKQVo0F2mfnJqYpjY6eTtdLE/b47dh512o0sOvPJTqu402ZjlW7NLhZM2yWwBuZKDVQ6NRAMiY5rAJJVnNzvFVpzqinHhhO2csXg7c+LOyJgENYXt2avq8LeLW4x/zuhNTBXaqBkqIFgCATXACRJRxqnI/hJ0nXFbbOjdd8RDER8r/9d7nNFi+2/MYFNATKlBkqSGggGSHANQHKE1pyO4CdpsfPLiRuDdGOu4bXPLmC+fI4kTQ0EAyK4BiApQmtOp1iozQlb2i514saAZRdeN1vdjT67gPlQA2VBDQQDILgGIBlCa06nCKpadlAWnLgxaNmE181Wd20IYXsCmwJkSg2UFTUQ9JngGoAkFAXedqE1p3JrbJacuDFoMbzekMFe3unnGjBXaqAsqYGgjwTXAKRiZ1HowUOKYMoJW54u1WnKgO1MORgobu33cw2YEzVQ1tRA0CeL7Ujq4tlrl4QlixaExYtm94QPH5sI//PuE+HgkQnHCgxIcXK/3v5lquIW+512StaujO/vTruxte47goEYKT4jkuu8Lj6/tiSwKUCG1ECVoAaCPhBck71nrFkcnvQTS8ITL1gUfnz1gzcRPK6xKBw6NhHOW7kgPGpV/24sOHYihLsPnAwnx0M4eiKE74ydDMsWLwh33n0i3HXvePhU56iAG2apmGttbh/TcYt9NbSare6uTruxq+47goFY32x1t3TajW2J7d6tPr+AeVADVYMaCOZJcE02YkD9rDVLwtPXLAmNVQvDyqUhXLh6UVg6xKM4fq+Lzv9Ry/YlFz74+8suXtL79feuPKcXXN93aDzc9cPxsP/wePjbfzwh0IbTKG7x1k3CIzRb3W1usa+UONJhbafdGKv7jmAgtjZb3e2pHF9Fp+SmBDYFyJAaqHLUQDAPgmuSdO7yBeGXn728F1I/enRhL6iOf5aDuJ3nLl/0UMB9xVOW9QLt746Nh+/uHw/3HDgZPrHnaLj968cdfPBgR9oa+4GpipmO19kplTJSzHrcWPcdwUDE4ysGPZsT2b1uCwfmRA1USWogmAfBNUmYDKqf9/il4YLVCx7W1VwVPzm6sPeIb7sYZscO7L33ngx3/VCQTT0VI0IU5jxM0YVvMZtqirMeN3baDXdZMAibilmie8vcu8VnmG5rYNbUQJWmBoI5ElxTmsufsCT8ynNX9DqqH9uoXlB9NjGsf8qjF/cek0H2t7onw99/50R4z2cPGS1CHaQ2j5Q0bNGFX2nb3S7LAG1NoOs6la5vID9qoGpTA8EcCK4Zqsmw+qcvXNTXRROrIAbZT33M4t7jNc9YFr7VHQ9f3nc87Pibw+E7Y+N13z1UTOw4iAtqeV2ZqpgLa6HOahspwsUtdd8RDEQKXdeCa2DW1EC1oAaCORBcM3DC6tlbtnhBb+HH+JgaYuvEpkJ0WzMdt8fWw3Vx4amyRzpQWaV1XRfBkwXVgLlQA9WDGghmSXDNQDzxgkXhtS9YEZ72U0uKuc7M1akh9v+6+2T4y68eCzu+eNg+JUvNVnez2yA5VbEYkS78+thmkSIGZGOcE1vSrdiOaWDW1EC1owaCWZAo0lebnrcifOLa0fBnrxvpzW0WWvdXDLHjKJF/83Mrw+fffF644apz7WNytNWrxjQcF/VyZXGiDv02UmIgIIgA5kINVC9qIJgFHdfMW5zN/O9+/hzd1UMWx6686JKl4fkXL+l1Yd/0xcPh1q8eq9U+ID+6rZmOTqPaiifqTtwYhM0l3XbvcwyYFTVQbamBYIakjMxZHAfynqvODX/9xvN0V5dosgv7D19zbvj4b46G11++orb7gizoKGE6jot6Wt9sddfVfScwEOuLedND41gG5kgNVE9qIJghSSOzFgPrj7x2JPzn142GF1+ytNdxTRriHOw3vHhluP3N54U3vWSlV4WkNFvdjbqtOVVRtOs0qi8r6zMowx7boXMOmBU1UO2pgWAGBNfMWAysd1w9Ej762pFw6WMWh6UGzSSrsWphuOayFb1ueAE2CVGcMR3HRb1tGnZnLLUx7CDZcQzMlhqo3tRAMAOCa85qaof1s9YuDsuX6LDORRzfEgNsHdiUrSjKdJTwMM1WdzQW7fZK7W2u+w5gIK4c8m51yzcwY2ogCmogOItsemaL0KPsq1G1uhoWR4C87ZWrwmUXL+nNUSZfkx3YL3/ysvDOTz9Q5UUc1zVb3bK3YXen3RgreyMSpKOE6SjWCcVxYMYnfRcXPeu0G7uGtGd1zQGzoQYiqIHg7JIProuZqPGNfGkCm1MbsTv3qmctD+csE1hXSezAjos4XvOCk+F3Pn4wfO2ek1V7iu9KYBvi59Yt8XOr027sTmBzUjHsWaPkwQUNojWx3uu0GzvtDfosjgsZVnBtDQdgNtRABDUQnF2ywXVx68w2t88M18ufvDS8+aXnhAtWmyJTZXERxzj65fPfOBbe8uf3h4NHJuq+S/ot3p58ZbPVbXfajdpfQa/Rooz7Y8d98fuxKb+fqdEz3Goe/3xk8E9heIoFieoS9OwpjolQHBdnuytjXXE8hCq+9qcRPyectNFvQ5lzbUYpMBtqoDNSAwEPk3LH9U7zUIcnjgW54arVvRnWVXHXDx/sJj50LIRvdU/2nmPUvX883HXvyd6fn8lFj1oYzlu5sDdmI/6b+O8fPfpgoB//bPLr5SourvniS5aGT143Gj78xSPh/bcfruKhXbZWvAjXaTfq3lFRxW7rPUUXXyzA9w7xVvSeacZnTYYzU8PvtYmfFFXxFtk9xTHx0KNfo4OKk9zR4rVeV/xapZM5d2UwCMM6lxBcA7OhBpoFNRDUW5IpZbPV3Sq0Hp7XX74i/PplK7IcC/L9g+PhgaMT4Ttj4+H7B8Z7oy8+c+fR3n8PQ+xQv+j8ReHpa5b0Fq388XMXhAtXL+qFwrmI4fwbXrwy/OyTloVrP3IgfHdI+65Grmu2ujuHHWwmpirF2G0hhO3xwmrZc8w77cbeGJhP+aPTHl/FHUyTYfaGKb+OljyGqyrHxS3FxfZdxesyEFNGDz30WhcncpuLfZl759aIW2UfqdNuDLw4O+UzYvL3lQkG4vvE6C4gMWqgWVADzUxxp29Wd/vGtShCCJ9LYFNOaxi1GGeWXLxWFM91704cijjvOHZZx7EROdh/eKLXRR1//cLXj4c/332k9BEXP1rk8OHdypc/YUm47AlLw9pHLQqPayzq7evUxePgz39zNNz4/x3Wfd1/2+vajVUUI7kHHzuKmeUDK8gHqQjZJwv9RwTcU7q31035daC3ZlbgFtn9xTiz7WUeF8WJXKyZthTvtdwv/LtVtgSnfEaEqa9B8V7dkvnovnVzGN1UR5N3Ep16PNSVY4aBUAP1hxoI6iPFvtDNNZljVKrYZX3181ckPe4ihtJxxMc3vn+yF1J/Zd+JBLZqZm7/+vHeY1Lcz6962vLw/IuX9MaNPLaR5sWCuJ26rwdiTY07vnLuKIldJFtyDaxnakr39sOCiildmKPz+gbTy/m42FEcF6V23Z+quKtjQ3Hyti3TRa3dKpuY4ufW5maruyXjtWeGceE414vT+6YEUEl9pkGFqYH6TA0E1ZZicD2URVTqKgaT/+makfD4H0szOI1B9T92T4aPffnIw4Lf3MUQfscXD/ceoXgdfutFK8MlFy4O/8cFi5K7gDDZff3eXT/aZuZtY027d3L9TH9jp93YlsB2lGaaLsx+yrE4jx1Gm1MfZVGcvK1rtrrx+L0ugU2ajRFjHdJUfB7EAHtncRdRTk0mw/g5lGNwbQFpKIcaaEDUQFBNKQbXg+jsIoTw6qcvD298yYreTOOUxLC6870T4YOfP9ybUV0HMch+260PPPRMNz1vRXjZk5f2OrFTCbHjdvybn1sZXnTJ0l73ddljWchPMYIix46HqzvtxvYEtqOSik7u3I6LeMK2IaeTibgobLPVjdt7YwKbMxt1vciXhRhaFB1tuzIKr51bPFz8PNtY87U3oBRqoOFQA0G1pD94l754x6tXhX97xcpkQut77x8Pf/E/joaN7x0LV7xnLLz55vtrE1pPJ3Y1/9IH94fnvP2H4Q8+eSj8/bdPhKMn0giKn7V2cfiv/2o0PGNNRitOkoocu62F1oOX23GR3QnbpOJYfmMaWzNj7rxLXPFeyOl1yvEC6iBtFlpDadRAQ6IGguoQXFdcXBTwk9eNhiuesiwsW1xuJ28MYmMg+/o/PRBe8I77ah9Wn85kiH35O+4L/+WOo0nMmb5g9cLwJ782Et70kpWlbwtZya34aguthyK342JzzrdtFiNvdiSwKTOV88JKtVG8J9q5PN+iy5EQdqR+qz9UnBpoiNRAUA0pBtcWBumTy5+wJHzsN0bCReeXO896srs6BrExkK3S7OpBiqM5fveW+8PPvOu+8NsfO1h6F/bSxSFcc9mK8IFfXV3aNmSujp9tORXnt5n1OTQ5HRfXVyTk2VIswpaFYhQF6dtWdOPlYJ3jqcfPOSiXGmj41ECQuRSDa10AfRA7Y6//pXNLHQ0SZ1e/+zOHHuquNiN57m796rFe6P/PPrA/fOEbx8P+w+Xty8suXhI+ce1or5ufWanVZ1vR3bYmgU2Zqc15bGbeMpvtuK8qIc/kwnoJbMpMOWnLQHFc1XoR28zc0mk39tZ9J0BZ1EDlUANB/lINrnPp3kjSDVed2+uMLWs0yF0/PNnrEI6zq99/++Hk91dO4miV1334QPjZbfeFz955LDxwtJwA+/E/tqjXzW/u9YzdVsOTxZyKrraT+aHJqetxa3GyUwnFTNvbMnkuTtrykct4JcfUgwtqAuVRA5VEDQR5Sy64Lj4g3cY2B+cuX9DrhH3RJUtL+f6TgfXPXT/W6xBmcGL3+rUfORhe9M7yAuzYzf8nm0bCq5++3Ct9dltS38AByKU4369jcKhyKcb3VXTeeS71lbEOmSgu+u2p+37IRLZzaqEi1EDlUgNBppK81z/DIfqli2Mbdv7L0V4n7LDFxQMF1uWYGmDHOeLDnoG9dFEIb3n5yvCWl5+Tzk5Jz9U5L2oyD7kU59ur1FGSgVyK8UpeQM+o42ik2equTWA7mBlj/jJQvP+B8qiBSqQGgnwlO6S2025szmm18jLFcQ1xbMNPjAz35bzv0Hj40BcO9xYPFFiXKwbYcY54nIG959snhroty5csCL/ynOXhHa9eld6OKdf+IrSuYsfCTORSnOu2Hq4cjov9FX/f5vLcdBzlI4dA1PEElE0NVD41EGQo6dXVOu1GvNr32KL72tzraVz+hCXh3UNehDF29cbxFM//g/vCOz99aGjfl7OLM7Cv+uD+8Po/PRD+930nh7rHrnjKsnDTv1jtVXpwMZPrQwhr6xpaF10CIwlsytlYqGqIMlqws9Ldo8XnUg41lZO2fORwV9FoAtsA1JQaKA1qIMhT8iurFaFCbxXYZqu7ruTCM27HphK//8O87MnLwttftao3rmFY7rz7ZPidjx/sBaSk6/avHw+3bxsLb3rJyvDPnrm8N/98GJ65Zklvzvorbiht8sIbSz6B3isI7cnl9ja3tw+XLvx07EypnjkNJ22ZiOOWmq1u3XcDwJmogdKhBoLMJB9cT1X2nNhmq5vMzNZhh9aHjk2ED33+cHj/7YeH8w3pi9gR/9H/fiTccNXqcMmFwzlY4pz1EsPr3WY4JiGX+daC6+HKoQjfV5OZ9E7a6Lc4N3S9vQowLTVQOtRAkJmsgmseFEPrt73ynKGF1nFm8us+fKA3RzkXscP4pc1lobFqQXjyoxeHuOXLFi8Ijx5dGBYtfDCIj/8dH9M5cGQ8LF64IKxcuiB07x8P3xkbD41VC8PXv38i3HXvePiH7x0PX9k33FnScxUXz3zV+8bCq5++PLzxJSuGMlYmhtd/9rqR3sxtaimHjuvbLMo4dDkcF3W58JXD88zhlmoAmAk1UDrUQJAZwXVmJkPr0wWu/fTA0Ylww+cOhx1fTLvLOgayz3nc4jCyYmG46PyFvWB2vqMxfnLK+PefHF0YnvqYB3//rLUPf8vc9cOT4dCx0Au379h3PHz2fx1LdozKzXccCZ/qHA3/6ZqRXrA8aE959OKyx4ZQnhyKc93Ww5dD90gtTtqK0Q57QgiXJrA5pxVHxNWk+wuAalMDJUINBPkRXGfmrVesHEpo/c0fnAy/8acHet26KYmB9GtfsCJccuHiXkh90flDHPA9jR99/0XhsouXhDe8eGXYf3iiF2j/4OB4+M9fPtKbN52K2DUfg+TXX74ivH79yrB0wJ8AMSD//StXhbfecn8y+4ChUJwzHd1GadmV+klbccw4acvDLqNCAE5LDZQWNRBkRHCdkXe8etXAxzwcPTER/uLvjyUVNL78yUvDxqctD49rLOp1P6duZMWCXrdx9KJLlvbC4jhq5Mv7jocdf3O49/uyxVnlsTv8fb+8OvzEyGD36UuftDS89ZbkXzb6ayT1/amDoRSp3/a4r2aLq8aTtusS2I4zWefuCAAqQA2UFjUQZERwnZHmTwz25brv0Hj4/b84FP7yq0dL3ymbnrcivOzJS8NjG4vmPfajbHH748KI8fErz1kevtU9GTrfOxE++PnDpY4Vid/7xe+8L3zgV1f3usUH5ZxlC3qvZ+ojZ+iPlBaxPYPbkt2yioq3O2bwzOp2MSOHE9TRBLYBAOZMDZQkNRBkRHCdkRjiDkoKo0Euf8KS8CvPXRGe9lOLe2FnVcXXMT6ueMqy3n7/4j8eD+/57KHSFr+MC2++6SUrw68+d/nAxtA8/+IlgmtSott6+HIovmt1XMS7DpqtbgJbckZW1Qcgd2qgxKiBIC+C60w8e+3gOmK/8I3jvfCyLG95+Tlh/ROXhJ86r9x51WWIM6Dj48pLl4V/7J4M7/jUA+GOu04MfUve+elD4ct7j4e3v2ow42iGMZedZOTQcS24Hj7dRmm6LfG5xLqNAMidGihNaiDIhOC6xo4cnwg333E0vO3WB4a+E+Ks6jf+zMqw4YlLK91dPVNxnMilj1kc/vTXR3pd2B/78tFw05eG26EcF5F8zR/vDx/+FyMDn3sNJavTDL9U5FB81/G4GEtgG84k9YWT+BEn2ADTUwOlSQ0EmZBOZeI7Y/2dhXzsZAhvu/XQ0EPrJ16wKHzktSPh1t86rzcqQ2j9SLED+3detjLc/ubzeiM8himOitn43rFeeN5PcdFPaiP5rpJOu1GnVdNTkfxq+jVdsNPdB/SLW5oBpqcGSpMaCDIhuM7Ed8bGw73392f+dFyE8dd37A8333FkaE9+MrD+z68b7XUWL9Xrf1aNVQvDNZetGHqAHWdtv+KGsfA33zzet6/5/QPlzU5n6FLvKtmfwDbUUeonbfsS2IYyJN9hlcmCrwBwOmqgNKmBIBOC64x8uw8LJ+4/PNEbB/GVfcOZoxxHYHzgV1cLrOdhMsD+3L8+L7z66cuH9n2vuelA+C93HJ3314nd1sMee0KpUg+udVcwnbqOjzE2h34xKgQgT2ogIGmC64y0/uv94dg88uYYWv/C+8d64yCG4fevXBX++o3nhcsuXiKw7oMLVi8Mv3flOeGT1432OtiH4XdvuX/e4fWdd58MX7unv6NHSFrq84JN+sAAACAASURBVNhSn2dXVSkvfhOctCVNIJoHszgBpqcGSpMaCDIhuM5IDP++8I1jc9rgu354cmih9cufvLTXHfyqpy/rdVzTXxedvyj82etGep3sw9i/Mby+4XOHe4t5zlYcS/OvP3bQEUBKdFwznVqetHXajRyet9nJiWu2usnPb9VZB3BaaqB0qYGovSC4zs+1Hzk469nDMbSO40EGHVrHEHXH1SPhD19zbq87mMFZtnhBr5M9dl8PY3zIe3cdCh/6wpFZLbIYQ+s3fPTg0Dr8KV8m4QUA/ZXDibXgGgAgQ9LFDMXZwx+/42hv9MeZxA7Z/773RC+0jgvuDdKm560If7XlvPCstWaCDNN5Kx8cH/KJa0cH3n0dw+v/8BeHwj0zWGjxf993Mly9/cDQZqmTjByCax3XQ5bJwjK7EtiGsuxJfPvcJps+HWEA01ADJU8NBBmQMmbqrbfcH/7gUwvCv/v5c8ITL1gcLly9sBdcxhnYdx84Ge764Xj4w796YOCzheP3vOGq1QLrkj3+xxb1Lhz80V8dCjffcWRgGxO/dny86SUrw2UXLw0rlz44uiQUnf1jhybCzV85OtBtgHky4xoeLvX3hFA0fRsz2EYd1wCcSg0EGZA2Zix2Ub/55vtLewKXP2FJ+INfODeMrDDHOgXxdYjd1z/7pKXhdR8+MNAteuenD/UeAEB9FSOicliYsfbBdbPVnSi6C08X1Oye49/tzWRWLACQIcE1c/L7V64KVzx1aW/Wck4mO9IPHZsIq5c/OCnnwJGJh0apPHr0wT+Ls5xPjsdRHAvCo1blNVEnzr7+zJvOC7/5Hw8MvOMeTpFDV4BRIcOX/AiZTrtR59tk43tifQLbQZ5y6LYOguuHnOkiw5w/B5qt7un+at8Z9v3euf6doJyMqIHSpgaCDAiumZXJBRgvuXBRsjsuhtBxYcA4LuXYiYnw3751InTvPxlu/eqxOX/NGGi/+JJloXHugnDJhYtDY9XCh43JSM1PjCwM//HXR8IffHKwo0PgFMnPYeu0G0aFDJ9FO9OW+nvC8ZO2LTlspKCzNGuKx3SGHpR32o3NKe4kKs3PsLSpgSADgmtm7IkXLAof+rXVvdA2Jd8/+GBIfefdJ8IXvn4s3P71433fuu+MjYebvnT4EX8eg/xXrlsenvXYxb0Q+6LzFybThX7OsgXhLS9fGZ7zuMWljpQBgHk4XehFyZqt7uZMXp/UF9+if84WlAuugZyogai9ILhmpl725GXhrVesDOetLD+0jmM84giMuBjgBz9/uNRxGLG7OwbaN33pR3+26XkrwvMvXhJ++sJFpY8ZWb5kQbjiKcvCY85bFK764P5StwUAqIZmqxvvsNmWyZNxpw0AQKYE15zVv9ywMrz2BctL7yS+8+6T4cv7jof3fPbQQzOpU7Tji4d7j1AsYPkrz10RLn3M4l53dlni9//EtaPhn39of9L7DgZM1x3Tua3me0Wox1zsjOtCZ7Ln6jy/FeBM1EBA8gTXnNG/j4swPqW8RRjvvX887Pn2ifDuzx7KcqHBOLZkcnRJ7MR+9TOW9eZlx07oYXv8jy0Kf7XlvPAL7x8L3x0bL3fHUFWpL86oOC2H+Xxps2Aps9JsdbdntpiVYxwoixoobX4+QAYE15xWDK1/4enLStlBsbv6r/7haHj/7Y+cK52ryU7sOCv8t160Mjx77ZKhd2GPrFgQPvYbI+Hq7QeyvBBA8pJfnJFSOGmDCijGg+zMLLQOggmgRGoggHlKa5U9khEXYSwjtI5zq3/7YwfDq943VqnQeqoYGP/WRw6Gn3nXfeGzdx4LDxwd7uiOOKf8xs2rwzPWuG4FQPqarW7qd3NUXrPV3RJC2JthaL2v027sTWA7AGDW1ECg45pp3HDVueGfPH7JUHdNDKzf/ZlD4davHqvNSxJnTV/7kYO9ruu3v3JVeNYQO7BjeP3uXzpX5zUAOXA3RwmarW7sFNxcPNZk+jTMtwYgZ2ogak9wzcO8/vIV4UWXLB3aTrnnwHj4fz53ONx8x5HavhBTA+w/es25vREiS4fwzozhdeysv/wd9w3+mwEAs9ZsdTcMca+tK06Q1xWPXMPqqQTXAAAZE1zzML/8nOVD2SExrP1051h46y33ewEKcZ+87sMHejOwYzf0RecvGvj3bKxa2Jtl/rteBwBI0ee8KvOyM+NtBwCoPcE1D3nTS1aGR60a/NjzuPDitR85EL47Nm7nTyOO7vi568d63e9XP3/FwMeHPO9xwx0LAyUy55TpjNkrUEm3dNoN72+A0/MZCSTP4ow8ZN1PDTbAjB3FcY51XHhRaH12cXHKV75vrBf0D9JPji7sdXlDDQiumc5uewUqSbc1wJmpgYDkCa55yI+fO7jO3m/+4GQvhI1hLDMXA/4Y9H/oC4fD0RMTA9tzz33s8OaaAwAM2H7BNQBA/gTXPOTQsf4Ho0eOT4TP3nksvOIGXdbz8c5PHwrX3HQgdO+3DwEAzmKnMSEAAPkTXPOQZYv723H9wNGJ8LZbD4VrP3LQTu6Dr+w7Ea54z+BHhwAAZG6rFxAAIH+Cax5y7wP967iOncG//Cf7w813HLGD+yjOCY+jQ/7ifxzt69f9h+8dL/mZAQD0xY5Ou2FNAwCACljsRWTSnXefCM9cM/9DIs6z/ucf2t8LWVNzyYWLw7PXLgkrl4Zw0aMWhcaqhY/oNI+h+32HxsNd946H7v0nw+e/cTy55/Lmm+8P3+qOh9e+YPm8O+XvvX+8180NAFABuq0BACpCcM1D3vPZQ+GV65aFc5bNPQiNoXWcZ122R48uDK946rLwpEcvDo8eXfRgUH3+ojlvVQyue2H2D8fD9w+Mh7/55rFw61ePlfos37vrUPhW92T4vX96zrxesz3fFloDAJVwvW5rAIDqEFzzkBjO/skXDoc3vHjlnHbK33zzeG8BwbJset6K8My1i8NPX7g4/ORof6fgnLt8QTh3+aKHwu9XPX1ZaL1iIuy992T4+j0nw01fOhy+ds/wZ0//5VePhu8fPBne/UvnhvNWzv4533Ng3AxyAKAK9um2BgCoFsE1D/P+2w+HZ65dEv7J45fMaseUFVr/4jOWhVc9fXl4bGNRL1wepvj9nvLoxb1HDLJj93PneyfCtr8+FL4zNj60LYljPt7w0YOzDq9jB/lv3yy0BgAqYXOn3Sj/tj8AAPpGcM0jxAD6Ha9eFX7mp5eedX7y0RMT4a//57HezOVhiYHx21+5Klz6mMXhUavSWV80hufxEffbt+8bD+/bdWho40RieH319gPhQ7+2uje3+2xip3UMrc22BgAqII4I2eWFBACoFsE104pB9OVPWBLe/NJzwmPOe+QChjGw/l93nwz/96ceCHfcNZzw84kXLArtf7qqNwpkacJHbtxXj/+xReEPX3Nu+J2XjYedu4+Gd3760MC/bxxVcvk77gv//spV4XmPWzLtuJS4EGOcaW08CDW11gvPNNbZKZC1PZ12Y4uXEGDW1EBA8gTXnNbtXz8ebv/6WK/D+aXNZWHl0gfD60PHJsLNdxwZ2o6LAewfvebc5APr6cTu52suWxE2rlsW/tPfHumNYhm0373lwe73GPQ/97FLH/pu//C94zqsqTvBNdMZtVcgW/tDCBu8fABzogYCkie45qzioo3DDKqnuuGqc8Mz1iwJIyuGO7+632KAHRe9vOKpy8I7PvVA76LAoMUO7K/dM/igHACgBL3Q2lxrAIDqElyTpFc/fXl4w4tXzGhec07iCJHrf+nc8PffPhmu/ciB3kUBAABmbWOn3dhttwEAVFe1UkGyF8eS7Lh6JPzeledULrSeFGdgP2vt4vDJ60Z7AT0AcEY6ajnV1RZjBKAG1EDUnuCaZDxjzeLwX//VaC/UrYPzVi4M//aKleE9V53rIASA09BVyxRxPMgrO+3GdjsFgKpTA4HgmkS86SUrw4d+bXW4YHW9DsnYff3iS5aGT1w72luEEjK31wvINBwXabMwE7mYnGm90ysGZEINlDY1EGRAUkbp4gKM11y2ohfi1lWcff2x3xjpdZ1DxhTnTCf146LuJy3rEtgGOJs9RWit8wzIiRoobWogyIDgmtLEedax0/hFlyz1IhSjQ/5k04i51zA4ilOmc6m9Akm7RWgNMBBqICB52jspRQytY4fxRecv8gJMsXRRCG95+crw46sXhvfuOpTMdkFFjHghAbIRR4Ns7bQb27xkAAD1lHRw3Wx1460rm0MIG0MI6xPYJPpAaH1my5csCNdc9mDXtfAagJrbV/cdUFO3xXOATrthBBUAdaUGovZCysF1s9XdEEKIK4avSWBz6COh9dlNhtffPzAebr7jSOqbC5PG7AmmIXhKW+ojdBw/9aLLmn1ned/vPku9cba/h2HyMyxtaiDIQJLBdbPVjV3WNyawKfTZm16yUmg9QzG8/lcvXCG4np11zVa31A3otBu7St2AciU/f7TZ6q4zJ3Xoki+648XyGr93674wE+m4vgithY7l23OW8PdMn5djZ6kHxvwcpkbUQGlTA0EGkguum63u2hCCLouKevmTl5X2xO69fzz84P6J0L1/PNx594nQPTgR9v3wZLjnwIP/HUeY/PSFi3vB+sqlC8KzH7s4LF28IFx0/sJwweqFYdniBUPf5vh9Y9j/zk8bGTJD7yp7A5qtbuwW21mcfLtKnh4FKkB6Hutn5sC9cMo32Gt/AwA5SLHjersFtKrp8icsCT85unBoz+3oiYnwre54+PK+4+HmrxwJX7vn5Bn//4NHJsJ/23u894hu+tLD//7VT18efvZJS8NPX7goPGrV8J7HZRcvFVznJX5+bYqPZqt7dafd2F73HQIkbW3i26czsx4mRwQyIDW/IwxgOmogyEBSwXXRbW0Rxoq6/IlLh/LE/vd9J8NtXzse3vPZQ70wul/iyI7JsR0xhP/NDSvD2kctCiMrBtuJff45w+/0pm9ujKNLahRe59C9lXqBWkU5FN0bznLre5WlvpaIsRH1sFVwDVSQGihtaiDIwPDaRmdmo4Omup7w44O9TnLXD0+G3/7YwfDSbWPhbbc+0NfQ+lS3f/14uOqD+8PPbrsvfPbOY+GBo4P7Xj9+bmpvU2bpxmKx2crL5LZjwfWQmVcLzMCauvysBOpDDQQwf6mNCjF7tMLi6I5BiDOq3/GpB8KtXz029J0Xw/FrP3KwNx/7ba9cFV5w8dKwNMklTynZ1qKbgfL5OcN0Ul9VfiAyCQrN4a0PPysBhk8NlC41ELUXEuy4psLiAoj9FIPwj99xNLzwj+4rJbSeKgbYv/WRg+EXPzDWG1XST7GTnOytb7a6dSkK9yWwDWdSy+I8Abclvn0uaKTLSVt9rNd1DVSQGoi5UgNReyHRxRmpqP/374+Gay5b0ZcnF8PhGBSfbcHFYYvbE0eV/P6Vq8IVT10ali2e/3zqsUODG0PCUG2oyQIbezOYFwenqusFDSFh+voZeOSwjszmGs9aBSiDGghImuCaoYmh7p13nwyXXLhoXt/yC984Hl734QNJv3BvveX+8FedJeHtr1oVzls5vxsbbv7K0b5tF6XSzZAGCwCXY2/i+34kgW0oQ/KfS512o9YhZqfd6PuJdbPVHS3ekyke95uare7WTNZMAJgJNVCa1ECQidRGhXhjVtyHPn9ozk/wyPGJ8Kd/eyT50HpSXMDxNX+8f16jPmJn+c13HOn3psEgJf85XoQ2DFfyIVRNRxQYnVNDxWJh2xN+5lsT2AaAflEDpUkNBJlIKrguriilPh+VeYizqD975+znUR8+PhGu/8zh8LZbH8hq9393bLwXXsdO89m679B4bxwK0HcK1eHLYVX9Ol7QSP29sCeBbaiqbQk/r40uMAIVogZKkxoIMpHi4oy6LCru2o8cDH/zzeMzfpLHTobw1p0PhB1fPJzljokLN77qfWPhmz+YeXi9//BEeMNH05vhzbzkULT2Qw5zvAXXw+e4SEwRDKZ+e3BdPjeHrhjFcUuimxePyy0JbAdAP6iBEqMGgrwkF1x32o146+KOBDaFAbrmpgPh3Z85FO45MH7GbxLHbPziH4+Fv/xq/nOeX3HDWG/UyQNHT7/Y4tETE2HPt0+EX3j/WPjKvhND3T4Gri6jkHIostYmsA11k8NxUbfbZHM4Sa3DgrZlSnlciOAaqAo1UHrUQJCRJBdn7LQbm5utbvztpvK3hkF5/+2He49Nz1sRnrl2cVi9/MHrKDG83X94PHzw84cr13EcR53ER3zOz794SVi2eEHvz+Nz/v6B8XDTl6r3nOm5rdNu1KX4yGFBLauID1k8/ouf6ymrWyd+Du8D3UYD1Gk3djZb3Tiib02CmzfSbHU3Fw0tANlSAyVJDQQZSTK4Dj8Kr3cWM/hSLKjpkzgCZMcX67U3H3zOeY4+YU5qMwIp3n6eQXF+aQLbUEepBmSTYlC2rkYXmXQbEYo6+12J7omtiXeFA8yUGigtaiDISLLBdSg6QUIIsRtkXXFVrOxFA+I2rC95G4C8XF0sPFsne1IPh+Pq6TV8Xcq2N4ML0etqdKKQQ7dRDndw5G57ERCnOOtzTbPV3VicDwDkTA2UFjUQZCTp4HpSceWv9A/RZqu7VXANzND+OKOzprc55zLLT3A9XLsz+Bm6sQ4dnkVDQOqLEoUadX6VptNujBV3OKY6ni/OuhZcA7lTAyVCDQT5SW5xRoDM7S8WmF1X49mcOQTCGxPYhrox/zwdmzPYxn0JbENdbEv4ea6Pd8gksB0A86EGSocaCDKTRcc1wAy9seS7M8ZcHe/JoTi/tNnqro0zuRPYlrrI4b0xUpPRBDlcuPHeHJJi4bDbEu4G3OIOGSBzaqB0qIEgM4Jrauvc5QvCS5vLwsqlC8JFj1oYugfHw6FjIfzD946Hr+w74cDI025zi5OQS7G1uU4LZyYgl4s6G6s8mqC4RTaHRa99lg/X9oSD6ytdaAQypwZKgBoI8mRUCLXyxAsWhQ/86urwyetGw9/+n+eH37vynPA7L1sZ/vmzl4c3vHhl7/cf/hcj4Yu/c374+G+Ohje9ZKUDBGYpo4sHOdwqWBlxlm4mtz5uara6ZS8GPUhbMtlOd68MUTHaKuX3p4uMQLbUQMlQA0GGBNfUQgysP/rakbDzX46Gyy5eEi46f9EZn/bIigXhkgsXhWsuW9ELuN/y8nMcKDA7ORTna+ItkQlsR53k0jGZy4nNrBQno6kuwncqJ23Dl/K6DFUPUwbO/oPSqYFKpAaCfAmuqbzfv3JV+LPXjYSnPmZuk3HiSJFfec7y8Kkto70AHJiRXAquShbnCculG39LRUOeXI73/cZClCL1BYV9Xs/Pupw3HipADVQuNRBkSnBNpcVxH696+rKwbPGCeT/NnzpvUfiPvz4SXvbkZQ4aOLtcguv1zVbXyJDhyeWkbaRqIVmcEewWWc6kOFHekfBOqmqYMixr6/E0IVlqoJKogSBvgmsq6xPXjvbGffTTOcsWhLe/apXwGs4up0VFtgpDhianYrxVnOhUxbbiZDQHFiUqT8pd1yPFwmHMzQb7DUqlBiqPGggyJrimkuICjI//scGM9Vi6KITf+6fnGBsCZ5ZTcb6mKGgZsGJxoj0Z7edKrKxfzHK/MoFNmSknbSUpFtdN+T1qkca5E/pDidRA5VADQf4E11TOpuet6C3AOEix8/p9v7zawQOnkWFxvsnIkKHJqSC/tNnqpj7394yare66DGYXP0wRnlKelC/krfFZPWcj9h2UTg00RGogqAbBNZUSF1J83eXLh/KUfmJkYW/hR+C0ciu8bnRSPxS5HRfZXtQoRuDszOj22Oi2BLah7uIxsz/hfeBzeu6MxoJyqYGGRA0E1SG4plL+3c+fE85bObzD+qVPWuoAgtPLsWNAeD14uR4XWS1UVHQZ7S5G4eREp1HJijtmUu5Qi4vqmtc8N0ZjQbnUQEOgBoJqEVxTKc997GBHhJwqjgx5y8vPcRDB9HItvmKBvk1X2mBkOEZm0rviLbM5HBfFPMddGZ6wharM1KyA1MPNrEKUxGzKLYSCqlADDZ4aCKpHcE1lXP6EJeFRq4Z/SD9zzXDDcshFxsV5dF3s1NDVNzC5FuabiuMiya78Zqu7ttnqxn3755ndGjtpf6fdyGlh18rqtBt7Qwi3JPz8rozHewLbkatsQiioIDXQAKiBoLoE11TGa545nNnWp3psw9sIziDnW95ip8bnmq3uLuND+i7njpI1RVf+3nhcpBD8xFtiiwWUvpXZyvmn0mmUltQXtNqawDbk7KEQSoANQ6UG6iM1EFTfYq8xVfHo0UWlPJNlixeElz95abj1q8ccS/BI24vu5ZytL2aqbiuKyp2ddqNSxWVx4rGu+M/JLvP4370Tkk670dfO89hR0mx192V6G+ek3slbHKlQdPjEx67iToOBK+Y3biwWqst5P07lpC0h8XMu8fdpHHmxtegOZ26mfo7tKmbCxsdQPscSt3tYn+fUixpo/tRAUC+CaypjWYlH80XnlxOaQ+qK4nx/prfsnWqk6FCLYUkoVv6OJ/h7J0/2yz7JPc1ok1P/bOp/r5/Blx3UCuc7K3BRI0w9LsKDr8GeKeFP7/iYT7A25aLC2uKxofjvKrynptpftQtCFREv2L0r4aeyOZHO69zD85GiUzHnbsV+e6GF0hggNdAMqIGAILimSmLnc1kuepTgGs5g52RBWzHrTw1+i0B7f1GsD8pMwuYcVKEbfzqXFo+HjvniuAizvAiwtkJdRDPhhC1N24tgONWQYEu8GyaBzlhd38BsqIHOTA0EPERwDcCgVTW4Pp2RCoXLA1N04+8pTnDqwnFxek7aEhQD4eI28FQ/w0eKruttCWwLwIyogTiFGgjOwKpyAAxUcevbPnuZaaS++BvDsc8tsklLPRTeksA2AMyWGoigBoKzE1xTGUdPTJT2VO783kkHEpyZgozpOGkjOA7SFjsDBzjrvh/WNFvdzSVvwyDHQwHV5GcfwXEAZye4pjLufaC84PofvnfcgQRn5jZuHqGYS7vDnqk9nw/pS/3EutSu6wRmbAOZUQNRUAPBWQiuqYy77i2n6/ne+8fDV/adcCDBGRQriqfcsUd5ttr3tbZD6Je+TruxPfGRT5c2W90NJW/DnpK/P5AfNVC9qYFgBgTXVMZNXzpcylP5zti4gwhmRkcBj+CiRu05ac9H6l3XZR9Le0v+/kBm1EC1pwaCGRBcUxlfu+dk+OYPht91fdMXywnMITcWaeQMFO71tKM4aScPqQfX65ut7toSv78518BcqIHqSQ0EMyS4plLet+vQUJ/OnXefDLd+9ZiDCGZOcc4jdNqNXTqOasnnQUaKE+zU57GWeUwJroFZUwPVlhoIZkhwTaXEEPmuHw6v6/pDnx9uUA65K+ak7vdCMg0FfL3oNMpT6l3Xm0rsut5V0vcF8qcGqhc1EMyC4JrKecNHD4YHjk4M/Gl94RvHdVvD3Jh1zSMUHUdW168PJ+kZKt6nqS9CuKWMb1ossGUcFjBraqDaUQPBLAiuqZw46/oPPnkoHDk+uPA6dnW/7sMHHDwwB512Y6uTe05jq478WmjrNMpa6hcfNzdb3dGSvvfOkr4vkD81UD2ogWCWBNdU0s13HAkf+sKRgYTXMbR+zR+rKWCedBrwCEUhryO/2vZ5jbO3M/FwZaSsrmvjQoC5UgPVghoI5kBwTWW9d9ehcP1nDodjJ/r3DL/5gwdD64NHBj+KBKqsmHWd+u3mlKDoyHdsVNfmYqQCmSpev9RnXW8u45t22o3UQ30gYWqgylMDwRwIrqm0HV88HH7xA2O9wHk+9h+eCB+/42h4xQ1jQmvon7I64khfKaETA7ejmONJ/lLvGFvTbHXL+hxJPdQH0qYGqiY1EMyR4JrKizOvY+D8f/3lofCt7uwC7BhSx0UYf+H9Y+Gtt9zvYIE+Koq36+1TTtVpN3bHGYB2TKXsc7GqOopb2m9J/AmVNZJKcA3MmRqoktRAMA+Ca2rjpi8dDle8ZyxsfO9Y+Iv/cTTceffJ3rzqqaNE7r1/vPdn/33vid4Cj895+w97izB+d2zcgQKDYaFGplXcLnubvVMZG90eWzk5dF1vGPY3LUInn13AnKmBKkcNBPOw2M6jbmIH9ptv1j0NKYhFXHE79+e8IExjYwghhkBr7JysXV2EeVRIvGum2eruS/z9GcOfoYfXxff1cw2YDzVQNaiBYJ50XANQqmJkiFsieYSiO2Wjxc6ytqNYjJVqSr3ren2z1V037G9a/FzTLQnMmRqoEtRA0AeCawBK55ZITqfoUrFQUZ5u6bQbXrtq255BqFLWXNGyZmwDFaEGypoaCPpEcA1AKmJXyR6vBqfqtBs7462WdkxW9jjZrr6iI3Bn4k90U7PVXTvsb2oBYqAf1EBZUgNBHwmuAUhCEYBsdksk0ylutXTilod4wrbBQkS1kUNncZld1xYgBuZFDZQVNRD0meAagGQUt0RuEF4zHSduWbjNCVu9dNqNvRmMetrcbHVHh/1Np8yoBZjv54kaKH1qIBgAwTUASRFecybFidvTHB9JiosQOWGrp9QXnxopq+u6+JkmbALmTQ2UNDUQDIjgGoDkCK85k+L4WGcmelLeaBGi+irClNRHYpQ1LmRy/+wo6/sD1aEGSpIaCAZIcA1AkorCfK3CnOkU4wk2WPysdDGsfFqn3dhW8/1ABl3XzVa3tGChCDWE18C8qYGSoQaCIRBcz87unDYWIHfxdrtOu7FOYc50iuMjdlG+0gJopYjvy3XFRSbI4cS91IUkhddAv6iBSqcGgiERXM+OeUWQNu/RippSmBsdwiN02o2dxW2zbXtnKOJdEC+M70uzHJlUHAuph7Jrmq1uqYslFuG1mddAX6iBhk4NBEMmuJ4dH0yQMFe8q60ozNfqvmY6RedR7KZ8rI7GgYkdXVfHuyA67cauij5H5if1WjEJmAAAB75JREFUcSGhzFnXk4qZ1y/UJQn0gxpoKNRAUBLB9SwIxSBpOnFrYMptkbEwv63u+2MI9mQSRD0kzn0sOhqdvPXPnuJkbW0RuMG0ipP51NclWN9sdTeUvRHFvlrncwroFzXQQKiBoGSC69nTGQFpcmGpRorCPAYPT1OY9128IPDGeNJTdJVkWaRPOXk7r3g+fn7P3o7idthsjwNKkcOs69IWaZyquBi7uei+thAx0BdqoL5QA0EiFnshZi2GY2sy22aoA8F1DRV3wmxutrpbiyBis8/oWYsnM7HzL45i2VW1eX3F84lB2rZmq7uuOEY2Ok5O65biWNhpdiNzEU/wm61ufM+NJLwDN8WfGzHcSWBbHuq+bra6m4sFJH0+AfOmBpo1NRAkSHA9e7GwvDK3jYYaMGusxorwIZ7sby0W3pp8pByclOW24kLP7iKoTiK4GYbiQkccNbNlyglc7Ny/tPrP/rT2T7lw4USNfondadclvje3ptJ5Pano6tte/Bzb7JyjFJNjyGrzs5F6UANNSw0EGRBcz55wDNLkvUlPsYhjfIRijunGmhbm+6cE1PGx12IyPzLlBC4eJ6PFcbKuBsfK5EnaruLChbtVGIRtGQTXG+N7P8WgYvLnWLPVXVt8Nm2uebjUD3umLLQ/+bNwd/FnYz4LqRM1kBoIciK4nqX44dZsdfe5vQaSsscVcqZTBLW9E9SiMN8wpTBfV4GO7P1TTrx3Fx1i8bHbe2Lmin31sPmFxUWPdcUjhkfrE38a09lXHA+7Ji9g1KnDnvLE46zZ6t6SeMfwSBHcbE1gW6ZVvF8nb/NfW/zsmnzU+VxkaggdTmle2D3l7/b6zIMzUwMBqVswMTHhRZqlYm5f6l0kUCdv7LQbOSwGRWKKIGAyDBgtCvTRBLpNpp6U751yy7LusBJNOV5OfYSSTur2TTk2dk351fEBFVd8Hq2b8hhNOFzad5rRG2PTrFEy3Z+5GAslUwMBZRFcz0ExE+rvsttwqK7znNAwCFOK9EmT4cBcTTuqwwiPaik6laY69TiajVOPDR2EwBkV5yqTP6vm8/mzd6aznv0cA4IaCBgAwfUcNVvd3WbNQRJ2dNqNpBZXAgAAAGB+Ftp/c2YsAaRhu9cBAAAAoFp0XM9Ds9Xda5FGKNVtnXbj1NvRAAAAAMicjuv5SXYVcqgJ70EAAACACtJxPU9mXUNpdFsDAAAAVJSO6/nbkvsTgAztDyFYkBEAAACgogTX89RpN3aFEK7P+klAfrZ22o29XjcAAACAahJc90ecs7unCk8EMhBHhGzzQgEAAABUl+C6DzrtxlgxtmB/9k8G0hbfYxu9RgAAAADVJrjuk067sdu8axi4DcWFIgAAAAAqTHDdR512Y3sI4erKPCFIy9XFBSIAAAAAKk5w3WdFeG2xRuivq4v3FgAAAAA1ILgegE67EUeGvLFyTwzKIbQGAAAAqJkFExMTXvMBaba6ccHGGyv55GDw4kKMmzvtxk77GgAAAKBeBNcD1mx1N4QQYvA2UuknCv21L4Sw0UxrAAAAgHoyKmTAOu3GrhDC2hDCbZV+otA/t4QQ1gmtAQAAAOpLx/UQNVvdOPt6q+5rmFbsst5iNAgAAAAAgusha7a6oyGEbSGETbV64nB6+4v3xLZOuzFmPwEAAAAguC5Js9VdW3RfC7CpqxhYby8C672OAgAAAAAmCa5LVnRgxxEim0MIa2q9M6iLPUVgvV2HNQAAAADTEVwnpNnqrisC7A0hhEvrvj+olLg4aZxdvcuiiwAAAACcjeA6Yc1WNwbYMcxeW/wait/rzCZFcXHFyZEfu4vf7+60G7u8WgAAAADMhuCaeSsC9s/14Uu9sG4hZ7PVjXPOW/P9Op12Y0F/tggAAAAAyrfQawAAAAAAQEoE1wAAAAAAJEVwDQAAAABAUgTXAAAAAAAkRXANAAAAAEBSBNcAAAAAACRFcA0AAAAAQFIE1wAAAAAAJEVwDQAAAABAUgTXAAAAAAAkRXANAAAAAEBSBNcAAAAAACRFcA0AAAAAQFIE1wAAAAAAJEVwDQAAAABAUgTXAAAAAAAkRXANAAAAAEBSBNcAAAAAACRFcA0AAAAAQFIE1wAAAAAAJEVwDQAAAABAUgTXAAAAAAAkRXANAAAAAEBSBNcAAAAAACRFcA0AAAAAQFIE1wAAAAAAJEVwDQAAAABAUgTXAAAAAAAkRXAN+dvvNQQAAACgSgTX9MNue3HO+rHv7H8AAAAAKkVwzbx12o2xEMK+PnydXXV7NTrtxs4+dExv79PmAAAAAEASBNf0y3zD0x01fiW2zePfxgsGO/u4LQAAAABQOsE1/bJtnp3DW+v6SnTajfjc98zxn28uOt4BAAAAoDIE1/RFEZ5unOPXurrTbuyt+SuxYQ7h9dV1HK8CAAAAQPUJrumbIkR95Sw7r2P4WvsZzUXwH8Pr62fwv8eA+2n2GwAAAABVtWBiYsKLS181W921xeiPTWf4ureFELZ02o3d9v7DFftvYxFkj075y3hhYJcuawAAAACqTnDNwDRb3dEifF035XvEoHq30SAAAAAAwOkIrgEAAAAASIoZ1wAAAAAAJEVwDQAAAABAUgTXAAAAAAAkRXANAAAAAEBSBNcAAAAAAKQjhPD/A/NDs4N1tcTXAAAAAElFTkSuQmCC" alt="Project Icon" class="logo">
-    <div class="container">
-      <h1>⚙️ Cấu hình Wi-Fi</h1>
-      <form id="wifiForm">
-        <input name="ssid" id="ssid" type="text" placeholder="Tên Wi-Fi (SSID)" required><br>
-        <input name="password" id="pass" type="password" placeholder="Mật khẩu (bỏ trống nếu không có)"><br><br>
-        <button type="submit">Kết nối</button>
-        <button type="button" id="back" onclick="window.location='/'">Quay lại</button>
-      </form>
-      <div id="msg"></div>
-    </div>
-
-    <script>
-      const form = document.getElementById('wifiForm');
-      const msg = document.getElementById('msg');
-      const submit = form.querySelector('button[type="submit"]');
-      let timer;
-      let gotIP = false;
-      const POLL_MS = 1000;
-      const DISPLAY_MS = 2000;
-
-      function later(ms = POLL_MS) {
-        clearTimeout(timer);
-        timer = setTimeout(pollStatus, ms);
-      }
-
-      async function confirmSTA() {
-        try {
-          const r = await fetch('/confirm-sta', {method:'POST', cache:'no-store'});
-          if (!r.ok) throw new Error('ACK failed');
-          // Keep the success message visible when the AP disappears.
-        } catch (err) {
-          later();
-        }
-      }
-
-      async function pollStatus() {
-        try {
-          const r = await fetch('/wifi-status', {cache:'no-store'});
-          if (!r.ok) throw new Error('HTTP error');
-          const d = await r.json();
-
-          if (d.state === 'connecting') {
-            submit.disabled = true;
-            gotIP = false;
-            msg.textContent = 'Đang kết nối Wi-Fi...';
-            later();
-          } else if (d.state === 'connected' ||
-                     d.state === 'switching' || d.state === 'sta') {
-            gotIP = true;
-            submit.disabled = true;
-            msg.textContent = 'Đã kết nối! IP mới: ' + d.ip +
-              '. Hãy lưu IP, kết nối vào Wi-Fi router và truy cập IP này.';
-            if (d.state === 'connected') {
-              // Give the browser time to display the IP before ACK.
-              clearTimeout(timer);
-              timer = setTimeout(confirmSTA, DISPLAY_MS);
-            }
-          } else if (d.state === 'failed') {
-            gotIP = false;
-            submit.disabled = false;
-            msg.textContent = 'Thất bại: ' + d.error + ' Hãy thử lại.';
-          } else {
-            gotIP = false;
-            submit.disabled = false;
-            msg.textContent = '';
-          }
-        } catch (err) {
-          if (!gotIP) msg.textContent = 'Mất kết nối tạm thời, đang thử lại...';
-          later();
-        }
-      }
-
-      form.onsubmit = async function(e) {
-        e.preventDefault();
-        clearTimeout(timer);
-        gotIP = false;
-        submit.disabled = true;
-        msg.textContent = 'Đang gửi yêu cầu kết nối...';
-        const body = new URLSearchParams({
-          ssid: document.getElementById('ssid').value,
-          pass: document.getElementById('pass').value
-        });
-        try {
-          const r = await fetch('/connect', {method:'POST', body});
-          if (!r.ok && r.status !== 409) {
-            msg.textContent = await r.text();
-            submit.disabled = false;
-            return;
-          }
-        } catch (err) {
-          // The request may have reached the ESP32 before the channel changed.
-        }
-        later();
-      };
-
-      pollStatus();
-    </script>
-  </body>
-  </html>
-  )rawliteral";
+form.onsubmit=e=>{e.preventDefault();connectRequest('/connect',payload(false));};
+$('useSaved').onclick=()=>connectRequest('/connect-saved');
+$('resetConfig').onclick=async()=>{
+  if(resetBusy||formBusy||!confirm('Xóa toàn bộ mật khẩu Wi-Fi đã nhớ và cấu hình CoreIOT?'))return;
+  resetBusy=true;disableConfig();
+  try{put('msg',await(await request('/reset-config',{method:'POST'})).text());form.reset();forgetIP();ackSent=false;readyBefore=false;scanOnce=false;knownNetworks=[];renderNetworks();}
+  catch(e){put('msg',e.message);}finally{resetBusy=false;}
+};
+if(lastIP)showIP(lastIP);
+setForm(false);
+pollData();pollWifi();
+</script></body></html>
+)IOTDASH";
 }
 
 // ========== Handlers ==========
-void handleRoot() { server.send(200, "text/html", mainPage()); }
+void handleRoot() { server.sendHeader("Cache-Control", "no-store"); server.send(200, "text/html; charset=utf-8", mainPage()); }
+
+// Shared LED control: both HTTP and MQTT use the same state and mutex.
+static SemaphoreHandle_t ledMutex = nullptr;
+
+static void applyLedLocked(uint8_t led, bool on)
+{
+    if (led == 1) {
+        digitalWrite(LED1_PIN, on ? HIGH : LOW);
+        led1_state = on;
+    } else {
+        strip.setPixelColor(0, on ? strip.Color(255, 0, 0) : strip.Color(0, 0, 0));
+        strip.show();
+        led2_state = on;
+    }
+}
+
+bool getLedStates(bool &led1, bool &led2)
+{
+    if (!ledMutex || xSemaphoreTake(ledMutex, pdMS_TO_TICKS(20)) != pdTRUE)
+        return false;
+    led1 = led1_state;
+    led2 = led2_state;
+    xSemaphoreGive(ledMutex);
+    return true;
+}
+
+bool setLedState(uint8_t led, bool on)
+{
+    if (led != 1 && led != 2) return false;
+    if (!ledMutex || xSemaphoreTake(ledMutex, pdMS_TO_TICKS(20)) != pdTRUE)
+        return false;
+    applyLedLocked(led, on);
+    xSemaphoreGive(ledMutex);
+    Serial.printf("[LED] LED%u %s\n", (unsigned)led, on ? "ON" : "OFF");
+    return true;
+}
 
 void handleToggle()
 {
     int led = server.arg("led").toInt();
-
-    if (led == 1)
-    {
-        led1_state = !led1_state;
-
-        digitalWrite(LED1_PIN, led1_state ? HIGH : LOW);
-
-        Serial.println(led1_state ? "LED1 ON" : "LED1 OFF");
+    if (led != 1 && led != 2) {
+        server.send(400, "application/json", "{\"error\":\"Invalid LED\"}");
+        return;
     }
-    else if (led == 2)
-    {
-        led2_state = !led2_state;
-
-        if (led2_state)
-        {
-            // Bat NeoPixel mau do
-            strip.setPixelColor(0, strip.Color(255, 0, 0));
-        }
-        else
-        {
-            // Tat NeoPixel
-            strip.setPixelColor(0, strip.Color(0, 0, 0));
-        }
-
-        strip.show();
-
-        Serial.println(led2_state ? "LED2 ON" : "LED2 OFF");
+    if (!ledMutex || xSemaphoreTake(ledMutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+        server.send(503, "application/json", "{\"error\":\"LED busy\"}");
+        return;
     }
-
+    bool on = !(led == 1 ? led1_state : led2_state);
+    applyLedLocked(led, on);
+    bool a = led1_state, b = led2_state;
+    xSemaphoreGive(ledMutex);
+    Serial.printf("[LED][WEB] LED%d %s\n", led, on ? "ON" : "OFF");
     server.send(200, "application/json",
-        "{\"led1\":\"" + String(led1_state ? "ON" : "OFF") +
-        "\",\"led2\":\"" + String(led2_state ? "ON" : "OFF") + "\"}");
+        "{\"led1\":\"" + String(a ? "ON" : "OFF") +
+        "\",\"led2\":\"" + String(b ? "ON" : "OFF") + "\"}");
 }
 
 // LAB4 - Exercise 5: read one shared averaged snapshot.
 void handleSensors()
 {
     SensorSnapshot s;
-    if (!getSensorSnapshot(&s)) {
-        server.send(200, "application/json",
-            "{\"temp\":\"--\",\"hum\":\"--\",\"hum_level\":\"unknown\",\"temp_level\":\"unknown\"}");
+    StaticJsonDocument<384> doc;
+    if (getSensorSnapshot(&s)) {
+        doc["temp"] = s.temperature;
+        doc["hum"] = s.humidity;
+        doc["temp_level"] = s.temp_level;
+        doc["hum_level"] = s.hum_level;
+    } else {
+        doc["temp"] = nullptr;
+        doc["hum"] = nullptr;
+        doc["temp_level"] = "unknown";
+        doc["hum_level"] = "unknown";
+    }
+    bool a, b;
+    if (!getLedStates(a, b)) {
+        server.send(503, "application/json", "{\"error\":\"LED busy\"}");
         return;
     }
-    String json = "{\"temp\":" + String(s.temperature, 2) +
-                  ",\"hum\":" + String(s.humidity, 2) +
-                  ",\"hum_level\":\"" + String(s.hum_level) +
-                  "\",\"temp_level\":\"" + String(s.temp_level) + "\"}";
+    doc["led1"] = a ? "ON" : "OFF";
+    doc["led2"] = b ? "ON" : "OFF";
+    String json;
+    serializeJson(doc, json);
+    server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json", json);
 }
 
-void handleSettings() { server.send(200, "text/html", settingsPage()); }
+static void handleAI()
+{
+    TinyMLResult ai{};
+    StaticJsonDocument<512> doc;
+    bool valid = getTinyMLResult(ai);
+    doc["valid"] = valid;
+    if (valid) {
+        const char *labels[] = {"COLD", "NEUTRAL", "HOT"};
+        float scores[] = {ai.cold, ai.neutral, ai.hot};
+        doc["label"] = labels[ai.predictedClass];
+        doc["confidence"] = scores[ai.predictedClass] * 100.0f;
+        doc["cold"] = ai.cold * 100.0f;
+        doc["neutral"] = ai.neutral * 100.0f;
+        doc["hot"] = ai.hot * 100.0f;
+        doc["temperature"] = ai.temperature;
+        doc["humidity"] = ai.humidity;
+        doc["count"] = ai.inferenceCount;
+        doc["inference_us"] = ai.inferenceUs;
+        doc["stack_free"] = ai.stackFree;
+        doc["age_ms"] = (uint32_t)(millis() - ai.updatedMs);
+    }
+    String json;
+    serializeJson(doc, json);
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", json);
+}
+
+void handleSettings() { server.sendHeader("Location", "/#settings"); server.send(302, "text/plain", ""); }
+
+static void requestConnection(const DeviceConfig &candidate, bool saved)
+{
+    pendingConfig = candidate;
+    autoConnect = false;
+    usingSavedConfig = saved;
+    configSaved = saved;
+    wifi_ssid = candidate.wifi_ssid;
+    wifi_password = candidate.wifi_pass;
+    staIp = "";
+    wifiError = "";
+    wifiState = WifiState::CONNECT_REQUESTED;
+}
+
+static void handleConnectSaved()
+{
+    if (!configIdle() || scanBusy()) {
+        server.send(409, "text/plain", "Wi-Fi configuration is busy");
+        return;
+    }
+    DeviceConfig saved;
+    if (!getDeviceConfig(saved) || saved.wifi_ssid.isEmpty() || saved.coreiot_token.isEmpty()) {
+        server.send(409, "text/plain; charset=utf-8", "Chưa có cấu hình đã lưu hợp lệ.");
+        return;
+    }
+    requestConnection(saved, true);
+    // Manual reconnection must still display IP and await browser ACK.
+    server.send(202, "text/plain", "Connecting using saved configuration...");
+}
 
 void handleConnect()
 {
-    if (wifiState != WifiState::AP_READY && wifiState != WifiState::FAILED) {
+    if (!configIdle() || scanBusy()) {
         server.send(409, "text/plain", "Wi-Fi configuration is busy");
         return;
     }
@@ -566,11 +456,37 @@ void handleConnect()
         server.send(400, "text/plain", "SSID is required");
         return;
     }
-    wifi_ssid = server.arg("ssid");
-    wifi_password = server.arg("pass");
-    staIp = "";
-    wifiError = "";
-    wifiState = WifiState::CONNECT_REQUESTED;
+    DeviceConfig candidate;
+    candidate.wifi_ssid = server.arg("ssid");
+    candidate.wifi_pass = server.arg("pass");
+    if (server.arg("useKnown") == "1") {
+        int i=profileIndex(candidate.wifi_ssid);
+        if(i<0) { server.send(409,"text/plain","Unknown saved network"); return; }
+        candidate.wifi_pass=profiles[i].pass;
+    }
+    candidate.coreiot_server = server.arg("mqttServer");
+    candidate.coreiot_server.trim();
+    candidate.coreiot_token = server.arg("mqttToken");
+    candidate.coreiot_token.trim();
+    if(candidate.coreiot_token.isEmpty()) {
+        DeviceConfig previous; getDeviceConfig(previous);
+        candidate.coreiot_token=previous.coreiot_token;
+    }
+    String portText = server.arg("mqttPort");
+    bool portValid = !portText.isEmpty() && portText.length() <= 5;
+    for (unsigned int i = 0; i < portText.length(); ++i) {
+        if (portText[i] < '0' || portText[i] > '9') portValid = false;
+    }
+    long port = portText.toInt();
+    if (candidate.wifi_ssid.length() > 32 || candidate.wifi_pass.length() > 64 ||
+        candidate.coreiot_server.isEmpty() || candidate.coreiot_server.length() > 253 ||
+        candidate.coreiot_token.isEmpty() || candidate.coreiot_token.length() > 256 ||
+        !portValid || port < 1 || port > 65535) {
+        server.send(400, "text/plain; charset=utf-8", "Cấu hình Wi-Fi hoặc CoreIOT không hợp lệ");
+        return;
+    }
+    candidate.coreiot_port = static_cast<uint16_t>(port);
+    requestConnection(candidate, false);
     server.send(202, "text/plain", "Connecting...");
 }
 
@@ -582,14 +498,30 @@ void handleWifiStatus()
         case WifiState::CONNECTING: state = "connecting"; break;
         case WifiState::WAIT_ACK: state = "connected"; break;
         case WifiState::SWITCH_PENDING: state = "switching"; break;
-        case WifiState::STA_READY: state = isWifiConnected ? "sta" : "failed"; break;
+        case WifiState::STA_READY: state = isWifiConnected.load() ? "sta" : "reconnecting"; break;
         case WifiState::FAILED: state = "failed"; break;
         default: break;
     }
-    // IP and error are generated by the firmware, not user input.
-    String json = String("{\"state\":\"") + state +
-                  "\",\"ip\":\"" + staIp +
-                  "\",\"error\":\"" + wifiError + "\"}";
+    DeviceConfig saved;
+    bool savedOnFlash = getDeviceConfig(saved);
+    StaticJsonDocument<1536> doc;
+    doc["state"] = state;
+    doc["ip"] = staIp;
+    doc["error"] = wifiError;
+    doc["saved"] = savedOnFlash;
+    doc["cloudKnown"] = !saved.coreiot_token.isEmpty();
+    doc["profileCount"] = profileCount;
+    doc["historySaved"] = historySaved;
+    doc["scanBusy"] = scanBusy();
+    // Never send Wi-Fi password or access token to the browser.
+    const bool idle = wifiState == WifiState::AP_READY || wifiState == WifiState::FAILED;
+    const DeviceConfig &visible = idle ? saved : pendingConfig;
+    doc["savedSsid"] = saved.wifi_ssid;
+    doc["ssid"] = visible.wifi_ssid;
+    doc["mqttServer"] = visible.coreiot_server;
+    doc["mqttPort"] = visible.coreiot_port;
+    String json;
+    serializeJson(doc, json);
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json", json);
 }
@@ -608,21 +540,54 @@ void handleConfirmSTA()
     }
 }
 
+static void handleResetConfig()
+{
+    if (!configIdle() || scanBusy()) {
+        server.send(409, "text/plain; charset=utf-8", "Nhấn BOOT để trở về AP trước khi xóa.");
+        return;
+    }
+    if (!initConfigStorage() ||
+        (LittleFS.exists(PROFILES_FILE) && !LittleFS.remove(PROFILES_FILE)) ||
+        (LittleFS.exists(PROFILES_TEMP) && !LittleFS.remove(PROFILES_TEMP)) ||
+        !Delete_info_File()) {
+        server.send(500, "text/plain; charset=utf-8", "Không xóa được cấu hình trong Flash.");
+        return;
+    }
+    for(uint8_t i=0;i<profileCount;++i) profiles[i]=WifiProfile{};
+    profileCount=0; historySaved=true; cancelScan();
+    setDeviceConfig(DeviceConfig{}, false);
+    pendingConfig = DeviceConfig{};
+    configSaved = false;
+    wifiState = WifiState::AP_READY;
+    server.send(200, "text/plain; charset=utf-8", "Đã xóa cấu hình. Hãy nhập lại thông tin.");
+}
+
 void setupServer()
 {
     server.on("/", HTTP_GET, handleRoot);
     server.on("/toggle", HTTP_GET, handleToggle);
     server.on("/sensors", HTTP_GET, handleSensors);
+    server.on("/ai", HTTP_GET, handleAI);
     server.on("/settings", HTTP_GET, handleSettings);
     server.on("/connect", HTTP_POST, handleConnect);
+    server.on("/connect-saved", HTTP_POST, handleConnectSaved);
     server.on("/wifi-status", HTTP_GET, handleWifiStatus);
+    server.on("/wifi-scan", HTTP_POST, handleScanStart);
+    server.on("/wifi-scan", HTTP_GET, handleScanStatus);
     server.on("/confirm-sta", HTTP_POST, handleConfirmSTA);
+    server.on("/reset-config", HTTP_POST, handleResetConfig);
     server.begin();
 }
 
 void startAP()
 {
+    cancelScan();
+    WiFi.setAutoReconnect(false);
     isWifiConnected = false;
+    wifiSession.fetch_add(1);
+    autoConnect = false;
+    usingSavedConfig = false;
+    staLossPending = false;
     connecting = false;
     staIp = "";
     wifiError = "";
@@ -641,12 +606,16 @@ void startAP()
 static void failWifi(const char *reason)
 {
     isWifiConnected = false;
+    wifiSession.fetch_add(1);
+    autoConnect = false;
     connecting = false;
     staIp = "";
     wifi_password = "";
     wifiError = reason;
-    // Stop STA without restarting the already running AP.
-    if (!WiFi.mode(WIFI_AP)) {
+    usingSavedConfig = false;
+    staLossPending = false;
+    // STA_READY may have disabled AP already: ensure AP is actually started.
+    if (!WiFi.mode(WIFI_AP) || !WiFi.softAP(ssid.c_str(), password.c_str())) {
         Serial.println("[WIFI] Could not restore AP mode");
     }
     isAPMode = true;
@@ -657,6 +626,7 @@ static void failWifi(const char *reason)
 
 void connectToWiFi()
 {
+    WiFi.setAutoReconnect(true);
     // Keep AP running while enabling the station interface.
     if (!WiFi.mode(WIFI_AP_STA)) {
         failWifi("Cannot enable AP_STA");
@@ -679,14 +649,31 @@ void connectToWiFi()
 void main_server_task(void *pvParameters)
 {
     pinMode(BOOT_PIN, INPUT_PULLUP);
+    ledMutex = xSemaphoreCreateMutex();
+    if (!ledMutex) {
+        Serial.println("[LED] Mutex creation failed!");
+        vTaskDelete(NULL);
+        return;
+    }
     // Preserve NeoPixel initialization from Exercise 1.
     strip.begin();
     strip.setBrightness(50);
     strip.clear();
     strip.show();
 
+    WiFi.persistent(false);
+    loadProfiles();
     startAP();
     setupServer(); // Register HTTP routes once.
+    if (getDeviceConfig(pendingConfig) && !pendingConfig.coreiot_token.isEmpty()) {
+        wifi_ssid = pendingConfig.wifi_ssid;
+        wifi_password = pendingConfig.wifi_pass;
+        autoConnect = true;
+        usingSavedConfig = true;
+        configSaved = true;
+        wifiState = WifiState::CONNECT_REQUESTED;
+        Serial.println("[WIFI] Auto-connect using saved configuration");
+    }
     bool lastBoot = HIGH;
     bool stableBoot = HIGH;
     unsigned long bootChanged = millis();
@@ -718,6 +705,7 @@ void main_server_task(void *pvParameters)
             }
         }
 
+        processScan();
         switch (wifiState) {
             case WifiState::CONNECT_REQUESTED:
                 connectToWiFi();
@@ -729,10 +717,32 @@ void main_server_task(void *pvParameters)
                     staIp = WiFi.localIP().toString();
                     success_ms = millis();
                     connecting = false;
-                    wifiState = WifiState::WAIT_ACK;
                     Serial.print("[WIFI] STA IP: ");
                     Serial.println(staIp);
-                    Serial.println("[WIFI] AP remains on; waiting for browser ACK");
+                    if (!usingSavedConfig) {
+                        DeviceConfig previous;
+                        bool hadPrevious=getDeviceConfig(previous);
+                        configSaved = initConfigStorage() && Save_info_File(pendingConfig);
+                        if(configSaved) {
+                            if(hadPrevious) rememberProfile(previous.wifi_ssid,previous.wifi_pass);
+                            rememberProfile(pendingConfig.wifi_ssid,pendingConfig.wifi_pass);
+                            historySaved=saveProfiles();
+                            if(!historySaved) Serial.println("[WIFI] Profile history save failed; active config saved");
+                        }
+                        setDeviceConfig(pendingConfig, configSaved);
+                        if (!configSaved) Serial.println("[CONFIG] Save failed; using RAM configuration");
+                    }
+                    // Cloud can start as soon as STA has an IP, independently of browser ACK.
+                    isWifiConnected = true;
+                    xSemaphoreGive(xBinarySemaphoreInternet);
+                    if (autoConnect) {
+                        ack_ms = millis();
+                        wifiState = WifiState::SWITCH_PENDING;
+                        autoConnect = false;
+                    } else {
+                        wifiState = WifiState::WAIT_ACK;
+                        Serial.println("[WIFI] AP remains on; waiting for browser ACK");
+                    }
                 } else if (now - connect_start_ms >= CONNECT_TIMEOUT_MS) {
                     failWifi("Connection timeout");
                 }
@@ -742,8 +752,11 @@ void main_server_task(void *pvParameters)
                 if (WiFi.status() != WL_CONNECTED) {
                     failWifi("STA connection lost");
                 } else if (now - success_ms >= ACK_TIMEOUT_MS) {
-                    // Unconfirmed configuration: do not silently cut off the AP.
-                    failWifi("Browser ACK timeout");
+                    // LAB4: do not leave AP+STA running indefinitely.
+                    // Serial remains the fallback if the browser never got the IP.
+                    Serial.printf("[WIFI] Browser ACK timeout; switching to STA. IP: %s\n", staIp.c_str());
+                    ack_ms = now;
+                    wifiState = WifiState::SWITCH_PENDING;
                 }
                 break;
 
@@ -757,20 +770,36 @@ void main_server_task(void *pvParameters)
                     }
                     wifiState = WifiState::STA_READY;
                     isAPMode = false;
-                    isWifiConnected = (WiFi.status() == WL_CONNECTED);
+                    bool connectedNow = WiFi.status() == WL_CONNECTED &&
+                                        WiFi.localIP() != IPAddress(0, 0, 0, 0);
+                    bool wasConnected = isWifiConnected.exchange(connectedNow);
                     wifi_password = "";
                     Serial.println("[WIFI] AP disabled - Mode: STA");
-                    if (isWifiConnected) xSemaphoreGive(xBinarySemaphoreInternet);
+                    if (connectedNow && !wasConnected) xSemaphoreGive(xBinarySemaphoreInternet);
                 }
                 break;
 
             case WifiState::STA_READY: {
                 bool connectedNow = WiFi.status() == WL_CONNECTED &&
                                     WiFi.localIP() != IPAddress(0, 0, 0, 0);
-                if (connectedNow) staIp = WiFi.localIP().toString();
-                bool becameConnected = connectedNow && !isWifiConnected;
-                isWifiConnected = connectedNow;
-                if (becameConnected) xSemaphoreGive(xBinarySemaphoreInternet);
+                if (connectedNow) {
+                    String newIp = WiFi.localIP().toString();
+                    if (newIp != staIp || staLossPending) {
+                        staIp = newIp;
+                        Serial.printf("[WIFI] STA IP: %s\n", staIp.c_str());
+                    }
+                    staLossPending = false;
+                    if (!isWifiConnected.exchange(true)) xSemaphoreGive(xBinarySemaphoreInternet);
+                } else {
+                    if (isWifiConnected.exchange(false)) wifiSession.fetch_add(1);
+                    if (!staLossPending) {
+                        staLossPending = true;
+                        staLostSince = now;
+                        Serial.println("[WIFI] STA lost; waiting for reconnect");
+                    } else if (now - staLostSince >= CONNECT_TIMEOUT_MS) {
+                        failWifi("STA reconnect timeout");
+                    }
+                }
                 break;
             }
             default:
