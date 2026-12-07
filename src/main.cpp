@@ -6,6 +6,7 @@
 #include "mainserver.h"
 #include "tinyml.h"
 #include "coreiot.h"
+#include "local_mqtt.h"
 
 void setup()
 {
@@ -40,6 +41,8 @@ void setup()
         Serial.println("[SYSTEM] TinyML task creation failed!");
     if (xTaskCreate(coreiot_task, "CoreIOT Task", 4096, NULL, 2, NULL) != pdPASS)
         Serial.println("[SYSTEM] CoreIOT task creation failed!");
+    if (xTaskCreate(local_mqtt_task, "Local MQTT Task", 8192, NULL, 2, NULL) != pdPASS) 
+        Serial.println("[SYSTEM] Local MQTT task creation failed!");
 }
 
 void loop()
