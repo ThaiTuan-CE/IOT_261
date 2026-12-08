@@ -6,6 +6,7 @@
 #include <math.h>
 
 #include "local_mqtt.h"
+#include "espnow_control.h"
 #include "global.h"
 #include "sensor_avg.h"
 #include "published_snapshot.h"
@@ -25,10 +26,46 @@ static const char* TOPIC =
 static WiFiClient localWiFiClient;
 static PubSubClient localClient(localWiFiClient);
 
+static const char* FAN_TOPIC =
+    "iot/ESP32_001/fan/set";
+
+static void onLocalMessage(
+    char* topic,
+    byte* payload,
+    unsigned int length)
+{
+    if (strcmp(topic, FAN_TOPIC) != 0)
+        return;
+
+    if (length == 4 &&
+        memcmp(payload, "AUTO", 4) == 0)
+    {
+        requestFanControl(FanCommand::Auto);
+        Serial.println("[LOCAL MQTT] FAN AUTO");
+    }
+    else if (length == 2 &&
+             memcmp(payload, "ON", 2) == 0)
+    {
+        requestFanControl(FanCommand::On);
+        Serial.println("[LOCAL MQTT] FAN ON");
+    }
+    else if (length == 3 &&
+             memcmp(payload, "OFF", 3) == 0)
+    {
+        requestFanControl(FanCommand::Off);
+        Serial.println("[LOCAL MQTT] FAN OFF");
+    }
+    else
+    {
+        Serial.println("[LOCAL MQTT] INVALID FAN COMMAND");
+    }
+}
+
 void local_mqtt_task(void *pvParameters)
 {
     localClient.setServer(BROKER_IP, BROKER_PORT);
-    localClient.setBufferSize(512);
+    localClient.setBufferSize(1024);
+    localClient.setCallback(onLocalMessage);
     localClient.setSocketTimeout(2);
     localClient.setKeepAlive(30);
 
@@ -68,6 +105,15 @@ void local_mqtt_task(void *pvParameters)
 
                 if (localClient.connect(clientId.c_str()))
                 {
+                    if (!localClient.subscribe(FAN_TOPIC, 1))
+                    {
+                        Serial.println("[LOCAL MQTT] SUBSCRIBE FAILED");
+                        localClient.disconnect();
+                        vTaskDelay(pdMS_TO_TICKS(100));
+                        continue;
+                    }
+
+                    Serial.println("[LOCAL MQTT] Subscribed FAN_TOPIC");
                     Serial.println(
                         "[LOCAL MQTT] Connected!"
                     );
@@ -92,16 +138,18 @@ void local_mqtt_task(void *pvParameters)
         {
             lastPublish = millis();
 
+            StaticJsonDocument<768> doc;
+
             SensorSnapshot sensor;
 
-            if (!getDisplaySnapshot(&sensor) ||
-                sensor.testMode != getTestMode())
-            {
-                vTaskDelay(pdMS_TO_TICKS(100));
-                continue;
-            }
+            bool sensorValid =
+                getDisplaySnapshot(&sensor) &&
+                sensor.testMode == getTestMode();
 
-            StaticJsonDocument<512> doc;
+            doc["sensor_valid"] = sensorValid;
+
+            if (sensorValid)
+            {
 
             doc["temperature"] = sensor.temperature;
             doc["humidity"] = sensor.humidity;
@@ -147,6 +195,8 @@ void local_mqtt_task(void *pvParameters)
                 doc["inference_us"] = ai.inferenceUs;
             }
 
+            }
+
             // Lay trang thai LED hien tai
             bool led1, led2;
 
@@ -156,7 +206,27 @@ void local_mqtt_task(void *pvParameters)
                 doc["led2_state"] = led2;
             }
 
-            char payload[512];
+            bool automatic, requested;
+            int relay;
+
+            getFanStatus(
+                automatic,
+                requested,
+                relay
+            );
+
+            doc["fan_mode"] =
+                automatic ? "AUTO" : "MANUAL";
+
+            doc["fan_requested"] = requested;
+            doc["fan_online"] = relay >= 0;
+
+            if (relay >= 0)
+            {
+                doc["fan_state"] = relay == 1;
+            }
+
+            char payload[768];
 
             serializeJson(
                 doc, payload, sizeof(payload)
@@ -178,3 +248,4 @@ void local_mqtt_task(void *pvParameters)
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
+

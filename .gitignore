@@ -10,3 +10,28 @@ __pycache__/
 gateway/.env
 
 fan_node/.pio/
+
+# PlatformIO build
+.pio/
+fan_node/.pio/
+
+# Python environment
+.venv/
+__pycache__/
+*.pyc
+
+# Credentials
+.env
+.env.*
+!.env.example
+
+# Local database
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Backup
+.git.zip
+*.bak
+

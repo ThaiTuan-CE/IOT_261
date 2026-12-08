@@ -2,25 +2,39 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <esp_idf_version.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
 #define ESPNOW_CHANNEL 6
 #define RELAY_PIN 4
-
 #define RELAY_ON HIGH
 #define RELAY_OFF LOW
+
+// MAC YoloUNO COM10
+static uint8_t yoloMAC[] = {
+    0x30, 0x30, 0xF9,
+    0x35, 0xA1, 0x54
+};
 
 QueueHandle_t commandQueue = nullptr;
 
 bool fanState = false;
 bool espnowReady = false;
 
-// Xu ly lenh nhan duoc
-void processPacket(const uint8_t *data, int len)
+// Nhan lenh tu YoloUNO
+void onDataRecv(
+    const esp_now_recv_info_t *info,
+    const uint8_t *data,
+    int len)
 {
-    if (len != 1 || commandQueue == nullptr)
+    if (info == nullptr ||
+        data == nullptr ||
+        len != 1 ||
+        commandQueue == nullptr)
+        return;
+
+    // Chi nhan lenh tu YoloUNO
+    if (memcmp(info->src_addr, yoloMAC, 6) != 0)
         return;
 
     uint8_t command = data[0];
@@ -31,30 +45,7 @@ void processPacket(const uint8_t *data, int len)
     xQueueOverwrite(commandQueue, &command);
 }
 
-// Callback tuong thich Arduino ESP32 Core 2.x va 3.x
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
-
-void onDataRecv(
-    const esp_now_recv_info_t *info,
-    const uint8_t *data,
-    int len)
-{
-    processPacket(data, len);
-}
-
-#else
-
-void onDataRecv(
-    const uint8_t *mac,
-    const uint8_t *data,
-    int len)
-{
-    processPacket(data, len);
-}
-
-#endif
-
-// Cap nhat trang thai quat
+// Dieu khien relay
 void setFan(bool state)
 {
     fanState = state;
@@ -67,7 +58,35 @@ void setFan(bool state)
     Serial.print("[FAN] STATE: ");
     Serial.println(fanState ? "ON" : "OFF");
 }
-// In thong tin thiet bi
+
+// Gui trang thai ve YoloUNO
+void sendFanFeedback()
+{
+    if (!espnowReady)
+        return;
+
+    uint8_t feedback = fanState ? 0xA1 : 0xA0;
+
+    esp_err_t result = esp_now_send(
+        yoloMAC,
+        &feedback,
+        sizeof(feedback)
+    );
+
+    if (result == ESP_OK)
+    {
+        Serial.print("[FEEDBACK TX] FAN: ");
+        Serial.println(fanState ? "ON" : "OFF");
+    }
+    else
+    {
+        Serial.printf(
+            "[FEEDBACK TX] ERROR: %s\n",
+            esp_err_to_name(result)
+        );
+    }
+}
+
 void printInfo()
 {
     Serial.println("========================");
@@ -92,7 +111,6 @@ void printInfo()
 
 void setup()
 {
-    // Khoi tao relay
     digitalWrite(RELAY_PIN, RELAY_OFF);
     pinMode(RELAY_PIN, OUTPUT);
     digitalWrite(RELAY_PIN, RELAY_OFF);
@@ -100,9 +118,12 @@ void setup()
     Serial.begin(115200);
     delay(2000);
 
-    commandQueue = xQueueCreate(1, sizeof(uint8_t));
+    commandQueue = xQueueCreate(
+        1, sizeof(uint8_t)
+    );
 
-    if (commandQueue == nullptr) {
+    if (commandQueue == nullptr)
+    {
         Serial.println("QUEUE INIT FAILED");
         return;
     }
@@ -110,23 +131,39 @@ void setup()
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
 
-    esp_err_t result = esp_wifi_set_channel(
+    if (esp_wifi_set_channel(
         ESPNOW_CHANNEL,
-        WIFI_SECOND_CHAN_NONE
-    );
-
-    if (result != ESP_OK) {
+        WIFI_SECOND_CHAN_NONE) != ESP_OK)
+    {
         Serial.println("SET CHANNEL FAILED");
         return;
     }
 
-    if (esp_now_init() != ESP_OK) {
+    if (esp_now_init() != ESP_OK)
+    {
         Serial.println("ESP-NOW INIT FAILED");
         return;
     }
 
-    if (esp_now_register_recv_cb(onDataRecv) != ESP_OK) {
-        Serial.println("REGISTER CALLBACK FAILED");
+    if (esp_now_register_recv_cb(onDataRecv)
+        != ESP_OK)
+    {
+        Serial.println("CALLBACK FAILED");
+        return;
+    }
+
+    // Dang ky YoloUNO de gui phan hoi
+    esp_now_peer_info_t peer = {};
+
+    memcpy(peer.peer_addr, yoloMAC, 6);
+
+    peer.channel = ESPNOW_CHANNEL;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
+
+    if (esp_now_add_peer(&peer) != ESP_OK)
+    {
+        Serial.println("ADD YOLO PEER FAILED");
         return;
     }
 
@@ -142,34 +179,44 @@ void setup()
 
 void loop()
 {
-    // Test truc tiep bang Serial Monitor
-    if (Serial.available()) {
+    // Test truc tiep bang Serial
+    if (Serial.available())
+    {
         char c = Serial.read();
 
-        if (c == '1') {
+        if (c == '1')
+        {
             Serial.println("[SERIAL TEST]");
             setFan(true);
+            sendFanFeedback();
         }
 
-        if (c == '0') {
+        if (c == '0')
+        {
             Serial.println("[SERIAL TEST]");
             setFan(false);
+            sendFanFeedback();
         }
 
-        if (c == 'm') {
+        if (c == 'm')
+        {
             printInfo();
         }
     }
 
-    // Nhan lenh tu ESP-NOW
+    // Nhan lenh tu YoloUNO
     uint8_t command;
 
     if (espnowReady &&
-        xQueueReceive(commandQueue, &command, 0) == pdTRUE) {
-
+        xQueueReceive(commandQueue, &command, 0)
+        == pdTRUE)
+    {
         Serial.println("[ESP-NOW] Received command");
 
         setFan(command == 1);
+
+        // Gui phan hoi sau khi dieu khien relay
+        sendFanFeedback();
     }
 
     delay(10);
