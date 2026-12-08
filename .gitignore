@@ -8,3 +8,5 @@ gateway/.venv/
 __pycache__/
 
 gateway/.env
+
+fan_node/.pio/
