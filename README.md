@@ -525,3 +525,27 @@ IOT 261 - Smart Environment Monitoring & Control
 
 ESP32-S3 | TinyML | ESP-NOW | MQTT | CoreIOT | Flask
 
+
+## Hình ảnh kết quả thực hiện
+
+### 1. Webserver trên YoloUNO - T07, T04
+
+Giao diện giám sát môi trường, TinyML, REAL/TEST,
+điều khiển LED và cấu hình Wi-Fi AP/STA.
+
+![ESP32 Webserver](docs/images/esp32-webserver.webp)
+
+### 2. Local IoT Gateway Dashboard - T10, N06
+
+Giám sát dữ liệu MQTT, điều khiển quạt MANUAL/AUTO,
+quản lý thiết bị, biểu đồ và lịch sử sự kiện SQLite.
+
+![Local Dashboard](docs/images/local-dashboard.webp)
+
+### 3. CoreIOT Dashboard - T11, T12
+
+Giám sát môi trường, biểu đồ, điều khiển từ xa
+và quản lý cảnh báo trên CoreIOT.
+
+![CoreIOT Dashboard](docs/images/coreiot-dashboard.webp)
+
