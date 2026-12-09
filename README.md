@@ -74,7 +74,7 @@ flowchart TD
 
 | Thông số | Giá trị sử dụng |
 |---|---|
-| YoloUNO Serial | COM10 |
+| YoloUNO Serial | COM16 |
 | Fan Node Serial khi nạp code | COM11 |
 | Baud rate | 115200 |
 | ESP-NOW Channel | 6 |
@@ -296,7 +296,7 @@ Không đưa token hoặc file .env lên GitHub.
 ### 8.1. YoloUNO
 
 ```powershell
-& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -t upload --upload-port COM10
+& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -t upload --upload-port COM16
 ```
 
 ### 8.2. ESP32 Fan Node
@@ -308,7 +308,7 @@ Không đưa token hoặc file .env lên GitHub.
 ### 8.3. Serial Monitor
 
 ```powershell
-& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" device monitor -p COM10 -b 115200
+& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" device monitor -p COM16 -b 115200
 ```
 
 Sau khi nạp firmware, Fan Node có thể sử dụng nguồn
@@ -339,7 +339,7 @@ Mở các Terminal tại thư mục gốc IOT_261.
 ### Terminal 4 - Serial Monitor
 
 ```powershell
-& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" device monitor -p COM10 -b 115200
+& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" device monitor -p COM16 -b 115200
 ```
 
 Serial Monitor chỉ phục vụ kiểm tra và demo,
@@ -490,7 +490,7 @@ không thay thế kết quả nghiệm thu của giảng viên.
 
 | Hiện tượng | Cách kiểm tra |
 |---|---|
-| COM10 Access Denied | Đóng Serial Monitor đang sử dụng cổng |
+| COM16 Access Denied | Đóng Serial Monitor đang sử dụng cổng |
 | MQTT rc=-2 | Kiểm tra Broker, IP laptop và Firewall |
 | ESP-NOW Delivery Failed | Kiểm tra nguồn, MAC và Wi-Fi Channel |
 | DHT20 Not Found | Kiểm tra nguồn và dây I2C |
@@ -524,3 +524,4 @@ không thay thế kết quả nghiệm thu của giảng viên.
 IOT 261 - Smart Environment Monitoring & Control
 
 ESP32-S3 | TinyML | ESP-NOW | MQTT | CoreIOT | Flask
+

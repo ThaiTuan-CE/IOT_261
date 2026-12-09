@@ -35,3 +35,18 @@ __pycache__/
 .git.zip
 *.bak
 
+
+# Runtime and private configuration
+.pio/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.git.zip
+*.bak

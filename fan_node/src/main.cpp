@@ -1,4 +1,4 @@
-#include <Arduino.h>
+﻿#include <Arduino.h>
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -12,8 +12,8 @@
 
 // MAC YoloUNO COM10
 static uint8_t yoloMAC[] = {
-    0x30, 0x30, 0xF9,
-    0x35, 0xA1, 0x54
+    0x10, 0x20, 0xBA,
+    0x06, 0x17, 0xE8
 };
 
 QueueHandle_t commandQueue = nullptr;
@@ -221,3 +221,4 @@ void loop()
 
     delay(10);
 }
+
